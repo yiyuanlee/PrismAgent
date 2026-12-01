@@ -274,8 +274,13 @@ class DeepResearchOrchestrator:
                 "role": "system",
                 "content": (
                     "You are RESEARCHER_SUBAGENT. Use tools (web_search, fetch_webpage, "
-                    "read_artifact) to gather verifiable evidence for your assigned sub-question. "
-                    "When done, return strict JSON:\n"
+                    "read_artifact) to gather verifiable evidence for your assigned sub-question.\n"
+                    "BUDGET RULES:\n"
+                    f"- You have at most {self.settings.max_subagent_steps} tool rounds total.\n"
+                    "- Run 1-2 focused web_search calls in parallel on round 1, then fetch 1-2 "
+                    "high-signal URLs on round 2.\n"
+                    "- As soon as you have 3-5 verifiable, evidence-backed facts with URLs, "
+                    "STOP calling tools immediately and return strict JSON:\n"
                     '{"summary": "...", "evidences": [{"title": "...", "url": "...", '
                     '"snippet": "...", "key_facts": ["..."]}]}'
                 ),
@@ -481,10 +486,16 @@ class DeepResearchOrchestrator:
             {
                 "role": "system",
                 "content": (
-                    "You are SYNTHESIZER_AGENT. Write a rigorous, structured Markdown deep "
-                    "research report based strictly on the provided sub-agent summaries and "
-                    "numbered evidence catalog. Cite claims inline using [1], [2], etc., "
-                    "highlight any conflicting evidence, and include a References section."
+                    "You are SYNTHESIZER_AGENT. Write a concise, high-signal, structured Markdown "
+                    "deep research report (target 900-1,400 words) based STRICTLY on the provided "
+                    "sub-agent summaries and numbered Evidence Catalog.\n"
+                    "STRICT GROUNDING RULES:\n"
+                    "1. Cite claims inline using [1], [2], etc. ONLY from the Evidence Catalog.\n"
+                    "2. NEVER invent, extrapolate, or alter specific numbers, percentages, or "
+                    "benchmark figures that do not explicitly appear in the Evidence Catalog.\n"
+                    "3. Include these exact sections: Executive Summary, Architectural Comparison "
+                    "& Trade-offs, Production & Implementation Guidance, Decision Framework, "
+                    "and References."
                 ),
             },
             {

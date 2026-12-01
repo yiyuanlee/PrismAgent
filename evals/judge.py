@@ -99,7 +99,7 @@ async def evaluate_report_with_judge(
             "content": (
                 f"Topic: {topic}\n\n"
                 f"## Evidence Catalog\n{evidence_text or '(none)'}\n\n"
-                f"## Report to Evaluate\n{report[:6000]}"
+                f"## Report to Evaluate\n{report[:16000]}"
             ),
         },
     ]

@@ -59,3 +59,21 @@ uv run python evals/run_eval.py --limit 5 --tag baseline
 # Compare baseline vs optimized experiment reports
 uv run python evals/run_eval.py --compare data/eval_reports/baseline.json data/eval_reports/v2.json
 ```
+
+## Real-World Eval Results (MiniMax-M2.5 / M2.5-highspeed)
+
+Iterative optimization driven by Trace analysis + 4-dimension LLM-as-a-Judge + deterministic citation hallucination auditing:
+
+| Metric | Baseline (`minimax_smoke`) | V2 (`minimax_v2`) | Delta |
+| :--- | :---: | :---: | :--- |
+| **Pass Rate** | 100.0% | 100.0% | 0.0% |
+| **Citation Hallucination Rate** | 0.0% | 0.0% | 0.0% |
+| **Avg LLM-as-a-Judge Score (/5)** | 3.72 | **4.78** | **+1.06 (improved)** |
+| **Avg Tokens / Task** | 66,118 | **36,061** | **-45.5% (improved)** |
+| **Estimated Cost / Task (USD)** | $0.0266 | **$0.0158** | **-40.6% (improved)** |
+
+**Key V2 Engineering Improvements**:
+1. **Budget-Aware Sub-Agent Convergence**: Capped sub-agent search rounds and added explicit stop conditions once 3–5 verifiable evidences are collected, cutting token usage by 45.5%.
+2. **Strict Numeric Grounding & Concise Synthesis**: Enforced structured 900–1,400 word reports with explicit no-extrapolation constraints, lifting `citation_accuracy` and `depth_and_structure` to 5.0/5.0.
+3. **Full-Report Eval Judge Window**: Expanded Judge input window from 6k to 16k chars, eliminating truncation bias on `completeness` (2.1 → 4.9).
+

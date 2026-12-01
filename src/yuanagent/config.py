@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     db_path: Path = Path("data/yuanagent.db")
     artifacts_dir: Path = Path("data/artifacts")
     mcp_config_path: Path | None = None
-    max_subagent_steps: int = 6
+    max_subagent_steps: int = 4
     max_context_chars: int = 24_000
     tool_timeout_seconds: float = 15.0
     max_parallel_subagents: int = 4
