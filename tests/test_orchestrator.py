@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from yuanagent.agents.orchestrator import DeepResearchOrchestrator
+from yuanagent.api.server import create_app
+from yuanagent.config import Settings
+from yuanagent.core.context import ContextManager, DoomLoopDetector
+from yuanagent.core.store import StateStore
+from yuanagent.llm.client import MockLLMClient, ModelRouter, build_llm_router
+from yuanagent.schemas import ToolCallRequest
+from yuanagent.tools.research_tools import build_default_tool_registry
+
+
+@pytest.fixture
+def test_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        llm_provider="mock",
+        db_path=tmp_path / "test.db",
+        artifacts_dir=tmp_path / "artifacts",
+    )
+
+
+async def test_end_to_end_research_flow(test_settings: Settings) -> None:
+    store = StateStore(test_settings.db_path)
+    await store.init()
+    router = build_llm_router(test_settings)
+    tools = build_default_tool_registry(test_settings)
+    orchestrator = DeepResearchOrchestrator(test_settings, router, tools, store)
+
+    session = await orchestrator.create_session("Multi-Agent Systems", require_approval=False)
+    final = await orchestrator.run_until_pause_or_done(session.session_id)
+
+    assert final.status == "completed"
+    assert final.plan is not None
+    assert len(final.plan.subtasks) == 3
+    assert all(st.status == "completed" for st in final.plan.subtasks)
+    assert len(final.evidences) >= 1
+    assert "[1]" in final.final_report
+    assert final.total_tokens > 0
+
+    traces = await store.get_traces(session.session_id)
+    assert any(t.agent_name == "PlannerAgent" for t in traces)
+    assert any(t.step_type == "tool_call" for t in traces)
+    assert any(t.agent_name == "SynthesizerAgent" for t in traces)
+
+
+async def test_hitl_pause_and_resume(test_settings: Settings) -> None:
+    store = StateStore(test_settings.db_path)
+    await store.init()
+    router = build_llm_router(test_settings)
+    tools = build_default_tool_registry(test_settings)
+    orchestrator = DeepResearchOrchestrator(test_settings, router, tools, store)
+
+    session = await orchestrator.create_session("MCP Architecture", require_approval=True)
+    paused = await orchestrator.run_until_pause_or_done(session.session_id)
+
+    assert paused.status == "awaiting_approval"
+    assert paused.plan is not None
+    assert paused.final_report == ""
+
+    # User approves only the first 2 subtasks
+    resumed = await orchestrator.approve_and_resume(
+        session.session_id, updated_subtasks=paused.plan.subtasks[:2]
+    )
+    assert resumed.status == "completed"
+    assert resumed.plan is not None
+    assert len(resumed.plan.subtasks) == 2
+    assert "Deep Research Report" in resumed.final_report
+
+
+async def test_context_compaction_and_doom_loop() -> None:
+    router = ModelRouter(MockLLMClient(), "mock-fast", "mock-reasoning")
+    cm = ContextManager(max_chars=200, keep_recent_messages=2)
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "topic"},
+        {"role": "assistant", "content": "A" * 300},
+        {"role": "tool", "content": "B" * 300},
+        {"role": "assistant", "content": "recent1"},
+        {"role": "tool", "content": "recent2"},
+    ]
+    compacted, did_compact = await cm.compact_if_needed(messages, router)
+    assert did_compact is True
+    assert len(compacted) == 5
+    assert "[Compacted Earlier Findings]" in compacted[2]["content"]
+
+    detector = DoomLoopDetector(max_identical_calls=2, max_consecutive_errors=2)
+    call = ToolCallRequest(id="1", name="web_search", arguments={"query": "same"})
+    assert detector.record_calls([call]) is None
+    assert detector.record_calls([call]) is None
+    assert detector.record_calls([call]) is not None
+
+    assert detector.record_outcome(False) is None
+    assert detector.record_outcome(False) is not None
+
+
+async def test_fastapi_endpoints(test_settings: Settings) -> None:
+    api = create_app(test_settings)
+    await api.state.store.init()
+    transport = ASGITransport(app=api)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        health = await client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+
+        created = await client.post(
+            "/api/research", json={"topic": "Agent Eval Benchmarks", "require_approval": False}
+        )
+        assert created.status_code == 200
+        session_id = created.json()["session_id"]
+
+        # Wait briefly for background mock task to finish
+        for _ in range(20):
+            resp = await client.get(f"/api/research/{session_id}")
+            if resp.json()["status"] == "completed":
+                break
+            import asyncio
+
+            await asyncio.sleep(0.05)
+
+        final_resp = await client.get(f"/api/research/{session_id}")
+        assert final_resp.json()["status"] == "completed"
+
+        traces_resp = await client.get(f"/api/research/{session_id}/traces")
+        assert traces_resp.status_code == 200
+        assert traces_resp.json()["summary"]["llm_calls"] > 0

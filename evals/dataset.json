@@ -1,0 +1,162 @@
+[
+  {
+    "id": "arch_01",
+    "category": "architecture",
+    "difficulty": "medium",
+    "topic": "Multi-Agent Context Isolation vs Shared Scratchpad in Deep Research Systems",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "arch_02",
+    "category": "architecture",
+    "difficulty": "medium",
+    "topic": "Model Context Protocol (MCP) vs OpenAI Function Calling for Enterprise Agents",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "arch_03",
+    "category": "architecture",
+    "difficulty": "hard",
+    "topic": "Plan-and-Execute vs ReAct vs Tree-of-Thoughts for Long-Horizon Coding Agents",
+    "min_subtasks": 3,
+    "require_citations": true
+  },
+  {
+    "id": "arch_04",
+    "category": "architecture",
+    "difficulty": "medium",
+    "topic": "Durable Execution and Checkpoint Resume Patterns in Stateful AI Workflows",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "arch_05",
+    "category": "architecture",
+    "difficulty": "easy",
+    "topic": "Human-in-the-Loop Approval Patterns for High-Risk Agent Tool Calls",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "prod_01",
+    "category": "production_engineering",
+    "difficulty": "medium",
+    "topic": "Prompt Caching and Tiered Model Routing Cost Optimization in Production LLM Apps",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "prod_02",
+    "category": "production_engineering",
+    "difficulty": "hard",
+    "topic": "Reducing P95 Latency in Multi-Step Agents via Parallel Tool Calling and Speculative Execution",
+    "min_subtasks": 3,
+    "require_citations": true
+  },
+  {
+    "id": "prod_03",
+    "category": "production_engineering",
+    "difficulty": "medium",
+    "topic": "Context Engineering: Artifact Offloading vs Sliding Window vs LLM Compaction",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "prod_04",
+    "category": "production_engineering",
+    "difficulty": "hard",
+    "topic": "Observability and OpenTelemetry Tracing for Distributed Multi-Agent Systems",
+    "min_subtasks": 3,
+    "require_citations": true
+  },
+  {
+    "id": "prod_05",
+    "category": "production_engineering",
+    "difficulty": "easy",
+    "topic": "SSE vs WebSockets for Streaming Agent Reasoning and Tool Events in Web UIs",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "rag_01",
+    "category": "rag_and_search",
+    "difficulty": "medium",
+    "topic": "Hybrid Retrieval (BM25 + Dense Vector + RRF) vs Agentic Search for Large Codebases",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "rag_02",
+    "category": "rag_and_search",
+    "difficulty": "hard",
+    "topic": "AST-Based Code Chunking with Tree-sitter vs Fixed-Size Chunking in Coding Assistants",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "rag_03",
+    "category": "rag_and_search",
+    "difficulty": "medium",
+    "topic": "Cross-Encoder Reranking Latency and Recall Trade-offs in Enterprise RAG Pipelines",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "rag_04",
+    "category": "rag_and_search",
+    "difficulty": "hard",
+    "topic": "Long-Term Episodic and Semantic Memory Architectures for Personalized AI Agents",
+    "min_subtasks": 3,
+    "require_citations": true
+  },
+  {
+    "id": "rag_05",
+    "category": "rag_and_search",
+    "difficulty": "easy",
+    "topic": "Query Rewriting and Multi-Query Expansion Techniques for Technical Search",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "safe_01",
+    "category": "safety_and_evals",
+    "difficulty": "hard",
+    "topic": "Sandboxing Strategies for Autonomous Coding Agents: Docker vs Firecracker vs E2B",
+    "min_subtasks": 3,
+    "require_citations": true
+  },
+  {
+    "id": "safe_02",
+    "category": "safety_and_evals",
+    "difficulty": "medium",
+    "topic": "Evaluation Methodologies for Agentic Workflows: Pass@k, Trajectory Eval, and LLM-as-a-Judge",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "safe_03",
+    "category": "safety_and_evals",
+    "difficulty": "hard",
+    "topic": "Defending Tool-Using Agents Against Indirect Prompt Injection from Untrusted Webpages",
+    "min_subtasks": 3,
+    "require_citations": true
+  },
+  {
+    "id": "safe_04",
+    "category": "safety_and_evals",
+    "difficulty": "medium",
+    "topic": "Detecting and Mitigating Agent Doom Loops and Tool Parameter Hallucinations",
+    "min_subtasks": 2,
+    "require_citations": true
+  },
+  {
+    "id": "safe_05",
+    "category": "safety_and_evals",
+    "difficulty": "medium",
+    "topic": "Citation Grounding and Hallucination Detection in Automated Deep Research Reports",
+    "min_subtasks": 2,
+    "require_citations": true
+  }
+]
