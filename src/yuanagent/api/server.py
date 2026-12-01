@@ -15,6 +15,7 @@ from yuanagent.agents.orchestrator import DeepResearchOrchestrator
 from yuanagent.config import Settings, get_settings
 from yuanagent.core.store import StateStore
 from yuanagent.llm.client import build_llm_router
+from yuanagent.mcp.client import MCPManager
 from yuanagent.schemas import SubTask
 from yuanagent.tools.research_tools import build_default_tool_registry
 
@@ -36,6 +37,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     store = StateStore(cfg.db_path)
     router = build_llm_router(cfg)
     tools = build_default_tool_registry(cfg)
+    mcp_manager = MCPManager()
     orchestrator = DeepResearchOrchestrator(
         settings=cfg, router=router, tools=tools, store=store
     )
@@ -44,9 +46,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         await store.init()
+        if cfg.mcp_config_path:
+            await mcp_manager.load_from_file(cfg.mcp_config_path, tools)
         yield
         for task in list(background_tasks):
             task.cancel()
+        await mcp_manager.close()
 
     api = FastAPI(
         title="YuanAgent Deep Research API",
@@ -71,6 +76,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @api.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "provider": cfg.llm_provider}
+
+    @api.get("/api/tools")
+    async def list_tools() -> dict[str, Any]:
+        return {
+            "mcp_servers": mcp_manager.connected_servers,
+            "tools": tools.list_metadata(),
+        }
 
     @api.post("/api/research")
     async def start_research(req: StartResearchRequest) -> dict[str, Any]:

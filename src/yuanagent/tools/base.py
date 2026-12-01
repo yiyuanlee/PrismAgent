@@ -11,11 +11,22 @@ from yuanagent.schemas import ToolCallRequest, ToolExecutionResult
 
 
 class BaseTool(ABC):
-    """Base interface for all tools exposed to agents (and MCP)."""
+    """Base interface for all built-in and dynamically mounted MCP tools."""
 
     name: str
     description: str
-    args_schema: type[BaseModel]
+    source: str = "builtin"
+    args_schema: type[BaseModel] | None = None
+
+    def parameters_schema(self) -> dict[str, Any]:
+        if self.args_schema is not None:
+            return self.args_schema.model_json_schema()
+        return {"type": "object", "properties": {}}
+
+    def validate_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if self.args_schema is not None:
+            return self.args_schema(**arguments).model_dump()
+        return arguments
 
     def to_openai_schema(self) -> dict[str, Any]:
         return {
@@ -23,7 +34,7 @@ class BaseTool(ABC):
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.args_schema.model_json_schema(),
+                "parameters": self.parameters_schema(),
             },
         }
 
@@ -49,6 +60,17 @@ class ToolRegistry:
     def openai_schemas(self) -> list[dict[str, Any]]:
         return [t.to_openai_schema() for t in self._tools.values()]
 
+    def list_metadata(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": t.name,
+                "description": t.description,
+                "source": t.source,
+                "parameters": t.parameters_schema(),
+            }
+            for t in self._tools.values()
+        ]
+
     async def execute_one(self, call: ToolCallRequest) -> ToolExecutionResult:
         start = time.perf_counter()
         tool = self._tools.get(call.name)
@@ -63,9 +85,9 @@ class ToolRegistry:
             )
 
         try:
-            validated = tool.args_schema(**call.arguments)
+            validated_args = tool.validate_arguments(call.arguments)
             output, artifact_id = await asyncio.wait_for(
-                tool.run(**validated.model_dump()),
+                tool.run(**validated_args),
                 timeout=self.timeout_seconds,
             )
             return ToolExecutionResult(
