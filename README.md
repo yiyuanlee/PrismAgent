@@ -9,6 +9,14 @@ A production-grade, framework-free **Multi-Agent Deep Research Platform** built 
 - **Real-Time Next.js Console**: Live SSE execution timeline, HITL plan editor, parallel sub-agent status cards, rendered Markdown report with clickable evidence citations, and Trace observability dashboard.
 - **Observability & Eval Harness**: SQLite trace store + 20-case benchmark (`evals/dataset.json`), deterministic citation hallucination audit, 4-dimension LLM-as-a-Judge scorer, and `--compare` Before/After diff reporting.
 
+## Use Cases
+
+- **Technical Architecture & RFC Research**: Rapidly compare competing engineering solutions (e.g., *Docker vs Firecracker vs E2B*, *MCP vs Function Calling*) across architecture, benchmarks, and production trade-offs with clickable official doc citations.
+- **Competitive Intelligence & Market Briefs**: Use Human-in-the-Loop (HITL) plan review to lock analysis dimensions (features, pricing, recent releases), then dispatch parallel sub-agents to synthesize verifiable, citation-backed reports.
+- **Enterprise Knowledge + Web Fusion (via MCP Client)**: Dynamically mount internal MCP servers (Confluence, GitHub, SQL databases, issue trackers) alongside web search to produce internal root-cause investigations or cross-system briefs.
+- **Literature & Benchmark Reviews**: Decompose research topics into methods, public benchmarks, and limitations while enforcing strict numeric fidelity and 0% citation hallucination auditing.
+- **Research Plugin for AI Coding IDEs (via MCP Server)**: Mount `uv run python -m yuanagent.mcp.server` in Cursor or Claude Desktop to offload large documentation pages to artifacts without bloating IDE context windows.
+
 ## Architecture
 
 ```mermaid
