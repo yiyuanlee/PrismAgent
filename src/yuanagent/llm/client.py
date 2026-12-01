@@ -92,14 +92,16 @@ class OpenAICompatibleClient(BaseLLMClient):
         api_key: str,
         base_url: str,
         timeout: float = 90.0,
-        max_retries: int = 3,
-        base_backoff: float = 1.0,
+        max_retries: int = 5,
+        base_backoff: float = 2.0,
+        max_concurrent_requests: int = 3,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
         self.base_backoff = base_backoff
+        self._sem = asyncio.Semaphore(max_concurrent_requests)
 
     def _build_payload(
         self,
@@ -146,18 +148,24 @@ class OpenAICompatibleClient(BaseLLMClient):
 
         for attempt in range(self.max_retries + 1):
             try:
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with self._sem, httpx.AsyncClient(timeout=self.timeout) as client:
                     resp = await client.post(
                         f"{self.base_url}/chat/completions",
                         headers=headers,
                         json=payload,
                     )
-                    if resp.status_code in RETRYABLE_STATUS_CODES and attempt < self.max_retries:
-                        await asyncio.sleep(self.base_backoff * (2**attempt))
-                        continue
-                    resp.raise_for_status()
-                    data = resp.json()
-                    break
+                if resp.status_code in RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                    retry_after = resp.headers.get("Retry-After")
+                    delay = (
+                        float(retry_after)
+                        if retry_after and retry_after.replace(".", "", 1).isdigit()
+                        else self.base_backoff * (2**attempt)
+                    )
+                    await asyncio.sleep(min(delay, 30.0))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                break
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_err = exc
                 if attempt < self.max_retries:

@@ -64,16 +64,20 @@ uv run python evals/run_eval.py --compare data/eval_reports/baseline.json data/e
 
 Iterative optimization driven by Trace analysis + 4-dimension LLM-as-a-Judge + deterministic citation hallucination auditing:
 
-| Metric | Baseline (`minimax_smoke`) | V2 (`minimax_v2`) | Delta |
-| :--- | :---: | :---: | :--- |
-| **Pass Rate** | 100.0% | 100.0% | 0.0% |
-| **Citation Hallucination Rate** | 0.0% | 0.0% | 0.0% |
-| **Avg LLM-as-a-Judge Score (/5)** | 3.72 | **4.78** | **+1.06 (improved)** |
-| **Avg Tokens / Task** | 66,118 | **36,061** | **-45.5% (improved)** |
-| **Estimated Cost / Task (USD)** | $0.0266 | **$0.0158** | **-40.6% (improved)** |
+| Run | Cases | Pass Rate | Citation Hallucination | Avg Judge (/5) | P50 / P95 Latency | Avg Tokens / Task | Avg Cost / Task (USD) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline** (`minimax_smoke`) | 1 | 100.0% | 0.0% | 3.72 | 126.8s / 126.8s | 66,118 | $0.0266 |
+| **V2 (n=5)** (`minimax_v2_n5`) | 5 | **100.0% (5/5)** | **0.0% (42/42)** | **4.65** | 92.8s / 108.0s | **34,642** (-47.6%) | **$0.0144** (-45.9%) |
+| **V2 (n=10)** (`minimax_v2_n10`) | 10 | **100.0% (10/10)** | **0.0% (77/77)** | **4.65** | **64.0s / 90.3s** | **29,126** (-55.9%) | **$0.0129** (-51.5%) |
 
 **Key V2 Engineering Improvements**:
-1. **Budget-Aware Sub-Agent Convergence**: Capped sub-agent search rounds and added explicit stop conditions once 3–5 verifiable evidences are collected, cutting token usage by 45.5%.
-2. **Strict Numeric Grounding & Concise Synthesis**: Enforced structured 900–1,400 word reports with explicit no-extrapolation constraints, lifting `citation_accuracy` and `depth_and_structure` to 5.0/5.0.
-3. **Full-Report Eval Judge Window**: Expanded Judge input window from 6k to 16k chars, eliminating truncation bias on `completeness` (2.1 → 4.9).
+1. **Budget-Aware Sub-Agent Convergence**: Capped sub-agent search rounds and added explicit stop conditions once 3–5 verifiable evidences are collected, cutting token usage by 55.9% on the 10-case benchmark.
+2. **Strict Numeric Grounding & Concise Synthesis**: Enforced structured 900–1,400 word reports with explicit no-extrapolation constraints, lifting Avg Judge score from `3.72` to `4.65 / 5.0` with `0.0%` citation hallucination across 77 citations.
+3. **Client-Side Bulkhead Rate Limiter**: Added `asyncio.Semaphore` concurrency throttling and `Retry-After` exponential backoff in `OpenAICompatibleClient` to eliminate `429 Too Many Requests` failures under parallel multi-agent load.
+4. **Full-Report Eval Judge Window**: Expanded Judge input window from 6k to 16k chars, eliminating truncation bias on `completeness`.
+
+## Model Context Protocol (MCP) Support
+
+- **MCP Server (stdio)**: Expose PrismAgent's research tools (`web_search`, `fetch_webpage`, `read_artifact`) to any MCP host via `uv run python -m yuanagent.mcp.server`.
+- **Dynamic MCP Client**: Set `YUAN_MCP_CONFIG_PATH=mcp_servers.json` (see `mcp_servers.example.json`) to dynamically discover and mount external MCP server tools into `ToolRegistry` at startup; inspect mounted tools via `GET /api/tools`.
 

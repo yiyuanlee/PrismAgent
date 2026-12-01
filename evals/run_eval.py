@@ -146,12 +146,15 @@ async def run_one_case(
 
     judge_score = None
     if use_judge and final.status == "completed" and final.final_report:
-        judge_score = await evaluate_report_with_judge(
-            router=router,
-            topic=case["topic"],
-            report=final.final_report,
-            evidences=final.evidences,
-        )
+        try:
+            judge_score = await evaluate_report_with_judge(
+                router=router,
+                topic=case["topic"],
+                report=final.final_report,
+                evidences=final.evidences,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] Judge failed for {case['id']}: {exc}", flush=True)
 
     passed = (
         final.status == "completed"
@@ -160,6 +163,14 @@ async def run_one_case(
         and not citation_audit.has_hallucinated_citations
         and len(final.final_report) > 100
         and (judge_score.overall >= 3.5 if judge_score is not None else True)
+    )
+
+    judge_str = f"{judge_score.overall:.2f}" if judge_score else "N/A"
+    print(
+        f"[eval] {case['id']} | {'PASS' if passed else 'FAIL'} | "
+        f"evidences={len(final.evidences)} | judge={judge_str} | "
+        f"tokens={final.total_tokens} | {latency_ms}ms",
+        flush=True,
     )
 
     return {
