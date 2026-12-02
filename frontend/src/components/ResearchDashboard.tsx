@@ -1,14 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   Activity,
   Bot,
   CheckCircle2,
-  Clock,
-  ExternalLink,
   FileText,
   Layers,
   Loader2,
@@ -33,7 +29,9 @@ import type {
   SubTask,
   TracesResponse,
 } from "@/lib/types";
+import { ActivityFeed } from "./ActivityFeed";
 import { HitlPlanEditor } from "./HitlPlanEditor";
+import { ReportViewer } from "./ReportViewer";
 import { TracePanel } from "./TracePanel";
 
 const SAMPLE_TOPICS = [
@@ -53,6 +51,8 @@ const PIPELINE_STEPS: { key: SessionStatus; label: string }[] = [
 export function ResearchDashboard() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSession, setActiveSession] = useState<ResearchSession | null>(null);
+  const [streamingReport, setStreamingReport] = useState("");
+  const [isStreamingReport, setIsStreamingReport] = useState(false);
   const [traces, setTraces] = useState<TracesResponse | null>(null);
   const [events, setEvents] = useState<LiveEventItem[]>([]);
   const [topic, setTopic] = useState("");
@@ -113,6 +113,7 @@ export function ResearchDashboard() {
         void refreshSessions();
 
         if (eventName === "done" || eventName === "error") {
+          setIsStreamingReport(false);
           es.close();
           eventSourceRef.current = null;
           if (eventName === "done") {
@@ -120,6 +121,19 @@ export function ResearchDashboard() {
           }
         }
       };
+
+      es.addEventListener("report_chunk", (ev: MessageEvent<string>) => {
+        try {
+          const parsed = JSON.parse(ev.data) as { delta?: string };
+          if (parsed.delta) {
+            setIsStreamingReport(true);
+            setStreamingReport((prev) => prev + parsed.delta);
+            setActiveTab("report");
+          }
+        } catch {
+          // ignore malformed delta
+        }
+      });
 
       const eventTypes = [
         "status",
@@ -154,6 +168,8 @@ export function ResearchDashboard() {
     setErrorMsg(null);
     setLoading(true);
     setEvents([]);
+    setStreamingReport("");
+    setIsStreamingReport(false);
     setActiveTab("stream");
     try {
       const res = await startResearch(topic.trim(), requireApproval);
@@ -170,6 +186,8 @@ export function ResearchDashboard() {
   const handleSelectSession = async (sessionId: string) => {
     setErrorMsg(null);
     setEvents([]);
+    setStreamingReport("");
+    setIsStreamingReport(false);
     closeStream();
     try {
       await syncSessionAndTraces(sessionId);
@@ -441,86 +459,16 @@ export function ResearchDashboard() {
 
               {/* Tab Content */}
               {activeTab === "report" && (
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                  <div className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900/60 p-6">
-                    {activeSession.final_report ? (
-                      <article className="markdown-body">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                          {activeSession.final_report}
-                        </ReactMarkdown>
-                      </article>
-                    ) : (
-                      <div className="py-10 text-center text-sm text-slate-400">
-                        报告尚未生成（当前状态：{activeSession.status}）
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="space-y-3">
-                    <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                      溯源证据库 ({activeSession.evidences.length})
-                    </div>
-                    {activeSession.evidences.length === 0 ? (
-                      <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 text-xs text-slate-500">
-                        等待 Sub-Agent 收集证据...
-                      </div>
-                    ) : (
-                      activeSession.evidences.map((ev) => (
-                        <div
-                          key={ev.id}
-                          className="rounded-xl border border-slate-800 bg-slate-900/70 p-3.5 space-y-1.5"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <span className="rounded bg-blue-600/20 px-1.5 py-0.5 font-mono text-[11px] text-blue-300">
-                              [{ev.id}]
-                            </span>
-                            {ev.url && (
-                              <a
-                                href={ev.url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 text-[11px] text-blue-400 hover:underline"
-                              >
-                                来源 <ExternalLink className="h-3 w-3" />
-                              </a>
-                            )}
-                          </div>
-                          <div className="text-xs font-semibold text-slate-200">{ev.title}</div>
-                          <p className="text-[11px] text-slate-400 leading-relaxed">{ev.snippet}</p>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
+                <ReportViewer
+                  topic={activeSession.topic}
+                  report={activeSession.final_report || streamingReport}
+                  evidences={activeSession.evidences}
+                  status={activeSession.status}
+                  isStreaming={isStreamingReport && !activeSession.final_report}
+                />
               )}
 
-              {activeTab === "stream" && (
-                <div className="rounded-xl border border-slate-800 bg-[#0b0e14] p-4 font-mono text-xs space-y-2 max-h-[460px] overflow-y-auto">
-                  {events.length === 0 ? (
-                    <div className="py-8 text-center text-slate-500">
-                      暂无实时 SSE 事件（可新建任务或在 HITL 审批后查看实时流）
-                    </div>
-                  ) : (
-                    events.map((ev) => (
-                      <div
-                        key={ev.id}
-                        className="flex items-start gap-3 rounded-lg border border-slate-800/70 bg-slate-900/50 px-3 py-2"
-                      >
-                        <span className="inline-flex items-center gap-1 text-slate-500 shrink-0">
-                          <Clock className="h-3 w-3" />
-                          {ev.receivedAt}
-                        </span>
-                        <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-blue-300 shrink-0">
-                          {ev.event}
-                        </span>
-                        <span className="text-slate-300 break-all">
-                          {JSON.stringify(ev.data)}
-                        </span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              )}
+              {activeTab === "stream" && <ActivityFeed events={events} />}
 
               {activeTab === "traces" && <TracePanel traces={traces} />}
             </>

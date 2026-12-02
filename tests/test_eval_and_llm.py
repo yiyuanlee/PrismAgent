@@ -13,6 +13,7 @@ from yuanagent.llm.client import (
     MockLLMClient,
     ModelRouter,
     OpenAICompatibleClient,
+    ThinkTagStreamFilter,
     is_reasoning_only_model,
 )
 from yuanagent.schemas import Evidence
@@ -108,3 +109,11 @@ async def test_llm_as_a_judge_and_diff_comparison(tmp_path: Path) -> None:
     diff_md = compare_reports(base, cand)
     assert "+30.0% (improved)" in diff_md
     assert "-15.0% (improved)" in diff_md
+
+
+def test_think_tag_stream_filter_across_chunk_boundaries() -> None:
+    flt = ThinkTagStreamFilter()
+    chunks = ["<thi", "nk>internal", " reasoning</th", "ink>Hello ", "world!"]
+    visible = "".join(flt.feed(c) for c in chunks) + flt.flush()
+    assert visible == "Hello world!"
+    assert "".join(flt.reasoning_parts) == "internal reasoning"

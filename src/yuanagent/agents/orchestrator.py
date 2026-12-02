@@ -508,7 +508,15 @@ class DeepResearchOrchestrator:
                 ),
             },
         ]
-        resp = await self.router.complete(messages, tier="reasoning", temperature=0.2)
+        async def _on_report_delta(delta: str) -> None:
+            await self._emit(session.session_id, "report_chunk", {"delta": delta})
+
+        resp = await self.router.complete_stream(
+            messages,
+            tier="reasoning",
+            on_delta=_on_report_delta,
+            temperature=0.2,
+        )
         await self._record_llm_trace(
             session=session,
             agent_name="SynthesizerAgent",
@@ -517,6 +525,6 @@ class DeepResearchOrchestrator:
             completion_tokens=resp.usage.completion_tokens,
             latency_ms=resp.latency_ms,
             cost=resp.usage.estimated_cost_usd,
-            detail={"evidence_count": len(session.evidences)},
+            detail={"evidence_count": len(session.evidences), "streamed": True},
         )
         return resp.content

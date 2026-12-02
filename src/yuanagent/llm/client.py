@@ -6,6 +6,7 @@ import re
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 import httpx
@@ -48,6 +49,70 @@ def split_think_tags(content: str, existing_reasoning: str = "") -> tuple[str, s
     return cleaned, combined_reasoning
 
 
+class ThinkTagStreamFilter:
+    """Stateful incremental filter that strips <think>...</think> during token streaming."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_think = False
+        self.reasoning_parts: list[str] = []
+
+    def feed(self, chunk: str) -> str:
+        self._buf += chunk
+        out: list[str] = []
+        while self._buf:
+            if not self._in_think:
+                idx = self._buf.find("<think>")
+                if idx != -1:
+                    if idx > 0:
+                        out.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len("<think>") :]
+                    self._in_think = True
+                else:
+                    # Keep trailing partial "<think>" prefix buffered
+                    keep = 0
+                    for k in range(1, min(len("<think>"), len(self._buf) + 1)):
+                        if "<think>".startswith(self._buf[-k:]):
+                            keep = k
+                    if keep:
+                        out.append(self._buf[:-keep])
+                        self._buf = self._buf[-keep:]
+                    else:
+                        out.append(self._buf)
+                        self._buf = ""
+                    break
+            else:
+                idx = self._buf.find("</think>")
+                if idx != -1:
+                    self.reasoning_parts.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len("</think>") :]
+                    self._in_think = False
+                else:
+                    keep = 0
+                    for k in range(1, min(len("</think>"), len(self._buf) + 1)):
+                        if "</think>".startswith(self._buf[-k:]):
+                            keep = k
+                    if keep:
+                        self.reasoning_parts.append(self._buf[:-keep])
+                        self._buf = self._buf[-keep:]
+                    else:
+                        self.reasoning_parts.append(self._buf)
+                        self._buf = ""
+                    break
+        return "".join(out)
+
+    def flush(self) -> str:
+        rem = self._buf
+        self._buf = ""
+        if self._in_think:
+            self.reasoning_parts.append(rem)
+            return ""
+        return rem
+
+
+DeltaCallback = Callable[[str], Awaitable[None]]
+
+
 def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
     in_price, out_price = MODEL_PRICING_PER_1M.get(model, (0.50, 1.50))
     return round((prompt_tokens * in_price + completion_tokens * out_price) / 1_000_000, 6)
@@ -79,6 +144,18 @@ class BaseLLMClient(ABC):
         json_mode: bool = False,
     ) -> LLMResponse:
         raise NotImplementedError
+
+    async def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        on_delta: DeltaCallback | None = None,
+        temperature: float = 0.2,
+    ) -> LLMResponse:
+        resp = await self.chat(messages=messages, model=model, temperature=temperature)
+        if on_delta and resp.content:
+            await on_delta(resp.content)
+        return resp
 
 
 class OpenAICompatibleClient(BaseLLMClient):
@@ -217,6 +294,115 @@ class OpenAICompatibleClient(BaseLLMClient):
             usage=usage,
             model=model,
             latency_ms=latency_ms,
+        )
+
+    async def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        on_delta: DeltaCallback | None = None,
+        temperature: float = 0.2,
+    ) -> LLMResponse:
+        payload = self._build_payload(
+            messages=messages,
+            model=model,
+            tools=None,
+            temperature=temperature,
+            json_mode=False,
+        )
+        payload["stream"] = True
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        start = time.perf_counter()
+        think_filter = ThinkTagStreamFilter()
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        prompt_tokens = 0
+        completion_tokens = 0
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                async with (
+                    self._sem,
+                    httpx.AsyncClient(timeout=self.timeout) as client,
+                    client.stream(
+                        "POST",
+                        f"{self.base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    ) as resp,
+                ):
+                    if resp.status_code in RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                        await resp.aread()
+                        await asyncio.sleep(min(self.base_backoff * (2**attempt), 30.0))
+                        continue
+                    resp.raise_for_status()
+
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw_data = line[5:].strip()
+                        if not raw_data or raw_data == "[DONE]":
+                            continue
+                        try:
+                            chunk_obj = json.loads(raw_data)
+                        except json.JSONDecodeError:
+                            continue
+
+                        if chunk_obj.get("usage"):
+                            u = chunk_obj["usage"]
+                            prompt_tokens = int(u.get("prompt_tokens", prompt_tokens))
+                            completion_tokens = int(u.get("completion_tokens", completion_tokens))
+
+                        choices = chunk_obj.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        if delta.get("reasoning_content"):
+                            reasoning_parts.append(str(delta["reasoning_content"]))
+                        raw_delta = delta.get("content")
+                        if raw_delta:
+                            visible = think_filter.feed(str(raw_delta))
+                            if visible:
+                                content_parts.append(visible)
+                                if on_delta:
+                                    await on_delta(visible)
+                    break
+            except (httpx.TimeoutException, httpx.TransportError):
+                if attempt < self.max_retries and not content_parts:
+                    await asyncio.sleep(self.base_backoff * (2**attempt))
+                    continue
+                raise
+
+        tail = think_filter.flush()
+        if tail:
+            content_parts.append(tail)
+            if on_delta:
+                await on_delta(tail)
+
+        full_content = "".join(content_parts).strip()
+        full_reasoning = "".join([*reasoning_parts, *think_filter.reasoning_parts]).strip()
+        if prompt_tokens == 0:
+            prompt_tokens = max(50, sum(len(str(m.get("content", ""))) for m in messages) // 4)
+        if completion_tokens == 0:
+            completion_tokens = max(20, (len(full_content) + len(full_reasoning)) // 4)
+
+        usage = TokenUsage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            estimated_cost_usd=estimate_cost(model, prompt_tokens, completion_tokens),
+        )
+        return LLMResponse(
+            content=full_content,
+            reasoning_content=full_reasoning,
+            tool_calls=[],
+            usage=usage,
+            model=model,
+            latency_ms=round((time.perf_counter() - start) * 1000, 2),
         )
 
 
@@ -403,6 +589,21 @@ class ModelRouter:
             tools=tools,
             temperature=temperature,
             json_mode=json_mode,
+        )
+
+    async def complete_stream(
+        self,
+        messages: list[dict[str, Any]],
+        tier: ModelTier = "reasoning",
+        on_delta: DeltaCallback | None = None,
+        temperature: float = 0.2,
+    ) -> LLMResponse:
+        model = self.resolve_model(tier)
+        return await self.client.chat_stream(
+            messages=messages,
+            model=model,
+            on_delta=on_delta,
+            temperature=temperature,
         )
 
 
