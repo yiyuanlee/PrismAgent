@@ -441,6 +441,27 @@ class MockLLMClient(BaseLLMClient):
                 model, json.dumps(judge_payload, ensure_ascii=False), [], prompt_tokens, start
             )
 
+        # 0b) Online VerifierAgent reflection call
+        if "VERIFIER_AGENT" in system_prompt:
+            verify_payload = {
+                "passed": True,
+                "unsupported_claims": [],
+                "summary": "All inline citations and factual claims verified against the evidence catalog.",
+            }
+            return self._finish(
+                model, json.dumps(verify_payload, ensure_ascii=False), [], prompt_tokens, start
+            )
+
+        # 0c) Follow-up deep dive synthesis call
+        if "FOLLOWUP_SYNTHESIZER" in system_prompt:
+            addendum = (
+                "### Targeted Deep-Dive Findings\n"
+                "Based on newly collected evidence and the existing report context, "
+                "parallel sub-agent isolation combined with tiered routing delivers predictable "
+                "latency and cost trade-offs in production [1].\n"
+            )
+            return self._finish(model, addendum, [], prompt_tokens, start)
+
         # 1) PlannerAgent response
         if "PLANNER_AGENT" in system_prompt:
             topic = user_prompt.replace("Research Topic:", "").strip() or "AI Agent Architecture"

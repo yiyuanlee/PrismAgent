@@ -70,7 +70,7 @@ class TraceRecord(BaseModel):
 
     session_id: str
     agent_name: str
-    step_type: Literal["llm_call", "tool_call", "compaction", "guardrail"]
+    step_type: Literal["llm_call", "tool_call", "compaction", "guardrail", "verification"]
     model: str | None = None
     detail: dict[str, Any] = Field(default_factory=dict)
     prompt_tokens: int = 0
@@ -78,6 +78,26 @@ class TraceRecord(BaseModel):
     latency_ms: float = 0.0
     estimated_cost_usd: float = 0.0
     status: Literal["ok", "error", "fallback"] = "ok"
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class VerificationResult(BaseModel):
+    """Online reflection & citation/fact audit result from VerifierAgent."""
+
+    passed: bool = True
+    hallucinated_citations: list[str] = Field(default_factory=list)
+    unsupported_claims: list[str] = Field(default_factory=list)
+    revised: bool = False
+    summary: str = ""
+
+
+class FollowUpTurn(BaseModel):
+    """A targeted follow-up deep dive appended to a completed research session."""
+
+    id: str
+    question: str
+    answer: str
+    new_evidence_ids: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -92,6 +112,7 @@ class ResearchSession(BaseModel):
         "awaiting_approval",
         "researching",
         "synthesizing",
+        "verifying",
         "completed",
         "failed",
     ] = "created"
@@ -99,6 +120,8 @@ class ResearchSession(BaseModel):
     plan: ResearchPlan | None = None
     final_report: str = ""
     evidences: list[Evidence] = Field(default_factory=list)
+    verification: VerificationResult | None = None
+    follow_ups: list[FollowUpTurn] = Field(default_factory=list)
     total_tokens: int = 0
     estimated_cost_usd: float = 0.0
     error: str | None = None

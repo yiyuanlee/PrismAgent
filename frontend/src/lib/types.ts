@@ -4,8 +4,25 @@ export type SessionStatus =
   | "awaiting_approval"
   | "researching"
   | "synthesizing"
+  | "verifying"
   | "completed"
   | "failed";
+
+export interface VerificationResult {
+  passed: boolean;
+  hallucinated_citations: string[];
+  unsupported_claims: string[];
+  revised: boolean;
+  summary: string;
+}
+
+export interface FollowUpTurn {
+  id: string;
+  question: string;
+  answer: string;
+  new_evidence_ids: string[];
+  created_at: string;
+}
 
 export interface Evidence {
   id: string;
@@ -41,6 +58,8 @@ export interface ResearchSession {
   plan: ResearchPlan | null;
   final_report: string;
   evidences: Evidence[];
+  verification?: VerificationResult | null;
+  follow_ups?: FollowUpTurn[];
   total_tokens: number;
   estimated_cost_usd: number;
   error?: string | null;
@@ -59,7 +78,7 @@ export interface SessionSummary {
 export interface TraceRecord {
   session_id: string;
   agent_name: string;
-  step_type: "llm_call" | "tool_call" | "compaction" | "guardrail";
+  step_type: "llm_call" | "tool_call" | "compaction" | "guardrail" | "verification";
   model?: string | null;
   detail: Record<string, unknown>;
   prompt_tokens: number;

@@ -32,6 +32,7 @@ function formatHumanEvent(ev: LiveEventItem): {
         planning: "PlannerAgent 正在拆解调研问题...",
         researching: `正在并行拉起 ${d.subtask_count ?? ""} 个隔离 Sub-Agent 开展调研`,
         synthesizing: `已汇总 ${d.evidence_count ?? 0} 条证据，SynthesizerAgent 正在撰写报告`,
+        verifying: "VerifierAgent 正在执行在线事实与引用自检...",
       };
       return {
         icon: <Layers className="h-4 w-4 text-blue-400" />,
@@ -92,6 +93,36 @@ function formatHumanEvent(ev: LiveEventItem): {
         icon: <CheckCircle2 className="h-4 w-4 text-emerald-400" />,
         title: `研究员 [${d.subtask_id}] 调研完成，提取 ${d.evidence_count ?? 0} 条证据`,
         tone: "border-emerald-500/25 bg-emerald-950/15",
+      };
+    case "verification":
+      return {
+        icon: d.passed ? (
+          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+        ) : (
+          <AlertTriangle className="h-4 w-4 text-amber-400" />
+        ),
+        title: d.revising
+          ? "VerifierAgent 发现潜在偏差，正在自动触发一轮修订..."
+          : d.revised
+          ? "VerifierAgent 自动修订完成，事实与引用校验通过"
+          : "VerifierAgent 在线事实与引用自检通过",
+        subtitle: String(d.summary || ""),
+        tone: d.passed
+          ? "border-emerald-500/35 bg-emerald-950/20"
+          : "border-amber-500/35 bg-amber-950/20",
+      };
+    case "followup_start":
+      return {
+        icon: <FileSearch className="h-4 w-4 text-blue-400" />,
+        title: `启动局部追问深挖 [${d.followup_id}]`,
+        subtitle: String(d.question || ""),
+        tone: "border-blue-500/30 bg-blue-950/15",
+      };
+    case "followup_done":
+      return {
+        icon: <Sparkles className="h-4 w-4 text-emerald-400" />,
+        title: `追问深挖完成，新增 ${d.new_evidence_count ?? 0} 条证据并已追加至报告`,
+        tone: "border-emerald-500/35 bg-emerald-950/20",
       };
     case "done":
       return {

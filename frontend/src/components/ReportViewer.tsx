@@ -3,8 +3,17 @@
 import { useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Check, Copy, Download, ExternalLink, Loader2, Sparkles } from "lucide-react";
-import type { Evidence } from "@/lib/types";
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Loader2,
+  Send,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
+import type { Evidence, VerificationResult } from "@/lib/types";
 
 interface ReportViewerProps {
   topic: string;
@@ -12,6 +21,9 @@ interface ReportViewerProps {
   evidences: Evidence[];
   status: string;
   isStreaming: boolean;
+  verification?: VerificationResult | null;
+  followUpLoading?: boolean;
+  onFollowUp?: (question: string) => Promise<void>;
 }
 
 /**
@@ -28,9 +40,13 @@ export function ReportViewer({
   evidences,
   status,
   isStreaming,
+  verification,
+  followUpLoading = false,
+  onFollowUp,
 }: ReportViewerProps) {
   const [activeCiteId, setActiveCiteId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [followUpText, setFollowUpText] = useState("");
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const evidenceMap = useMemo(() => {
@@ -81,11 +97,32 @@ export function ReportViewer({
       {/* Main Report Column */}
       <div className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900/60 flex flex-col">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-3">
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             {isStreaming ? (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-500/15 px-2.5 py-0.5 text-blue-300 font-medium">
                 <Loader2 className="h-3 w-3 animate-spin" />
-                Synthesizer 正在实时流式撰写报告...
+                正在实时流式撰写报告...
+              </span>
+            ) : status === "verifying" ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-amber-300 font-medium">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                VerifierAgent 正在核验事实与引用...
+              </span>
+            ) : verification ? (
+              <span
+                title={verification.summary}
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-medium ${
+                  verification.passed
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : "bg-amber-500/15 text-amber-300"
+                }`}
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {verification.revised
+                  ? "已自动反思修订并通过自检"
+                  : verification.passed
+                  ? "事实与引用自检通过"
+                  : "存在待核验声明"}
               </span>
             ) : report ? (
               <span className="inline-flex items-center gap-1.5 text-slate-400">
@@ -174,6 +211,62 @@ export function ReportViewer({
             </div>
           )}
         </div>
+
+        {/* Follow-up Deep Dive Box */}
+        {status === "completed" && onFollowUp && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!followUpText.trim() || followUpLoading) return;
+              const q = followUpText.trim();
+              setFollowUpText("");
+              await onFollowUp(q);
+            }}
+            className="border-t border-slate-800 bg-slate-950/60 p-4 space-y-2.5 rounded-b-xl"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-slate-300">
+                追问与局部深挖（复用当前证据库 + 定向补充检索）
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  "补充最新成本与延迟量化数据对比",
+                  "展开分析生产落地风险与反例",
+                ].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setFollowUpText(preset)}
+                    className="rounded-full border border-slate-800 bg-slate-900 px-2.5 py-0.5 text-[11px] text-slate-400 hover:border-slate-600 hover:text-slate-200"
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={followUpText}
+                onChange={(e) => setFollowUpText(e.target.value)}
+                placeholder="针对报告中的某一部分继续深挖..."
+                className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs text-slate-100 outline-none focus:border-blue-500 placeholder:text-slate-500"
+              />
+              <button
+                type="submit"
+                disabled={followUpLoading || !followUpText.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+              >
+                {followUpLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                定向深挖
+              </button>
+            </div>
+          </form>
+        )}
       </div>
 
       {/* Right Evidence Panel with Active Citation Preview */}

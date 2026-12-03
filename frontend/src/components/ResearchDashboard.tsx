@@ -19,6 +19,7 @@ import {
   getStreamUrl,
   getTraces,
   listSessions,
+  startFollowUp,
   startResearch,
 } from "@/lib/api";
 import type {
@@ -45,6 +46,7 @@ const PIPELINE_STEPS: { key: SessionStatus; label: string }[] = [
   { key: "awaiting_approval", label: "HITL 审批" },
   { key: "researching", label: "并行 Sub-Agent" },
   { key: "synthesizing", label: "Synthesizer 综合" },
+  { key: "verifying", label: "Verifier 自检" },
   { key: "completed", label: "完成" },
 ];
 
@@ -60,6 +62,7 @@ export function ResearchDashboard() {
   const [activeTab, setActiveTab] = useState<"report" | "stream" | "traces">("report");
   const [loading, setLoading] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [followUpLoading, setFollowUpLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -135,6 +138,11 @@ export function ResearchDashboard() {
         }
       });
 
+      es.addEventListener("report_reset", () => {
+        setStreamingReport("");
+        setIsStreamingReport(true);
+      });
+
       const eventTypes = [
         "status",
         "plan_ready",
@@ -142,6 +150,9 @@ export function ResearchDashboard() {
         "tool_call",
         "tool_result",
         "subagent_done",
+        "verification",
+        "followup_start",
+        "followup_done",
         "done",
         "error",
       ];
@@ -212,6 +223,23 @@ export function ResearchDashboard() {
       setErrorMsg(err instanceof Error ? err.message : "审批恢复失败");
     } finally {
       setApproving(false);
+    }
+  };
+
+  const handleFollowUp = async (question: string) => {
+    if (!activeSession) return;
+    setFollowUpLoading(true);
+    setErrorMsg(null);
+    setStreamingReport(activeSession.final_report || "");
+    setIsStreamingReport(false);
+    try {
+      await startFollowUp(activeSession.session_id, question);
+      await syncSessionAndTraces(activeSession.session_id);
+      connectStream(activeSession.session_id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "启动追问深挖失败");
+    } finally {
+      setFollowUpLoading(false);
     }
   };
 
@@ -362,7 +390,7 @@ export function ResearchDashboard() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-5 gap-2">
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
                   {PIPELINE_STEPS.map((step) => {
                     const isCurrent = activeSession.status === step.key;
                     const isDone = activeSession.status === "completed";
@@ -461,10 +489,13 @@ export function ResearchDashboard() {
               {activeTab === "report" && (
                 <ReportViewer
                   topic={activeSession.topic}
-                  report={activeSession.final_report || streamingReport}
+                  report={isStreamingReport ? streamingReport : activeSession.final_report || streamingReport}
                   evidences={activeSession.evidences}
                   status={activeSession.status}
-                  isStreaming={isStreamingReport && !activeSession.final_report}
+                  isStreaming={isStreamingReport}
+                  verification={activeSession.verification}
+                  followUpLoading={followUpLoading}
+                  onFollowUp={handleFollowUp}
                 />
               )}
 
@@ -486,6 +517,7 @@ function StatusPill({ status }: { status: SessionStatus }) {
     awaiting_approval: "bg-amber-500/20 text-amber-300",
     researching: "bg-indigo-500/20 text-indigo-300",
     synthesizing: "bg-purple-500/20 text-purple-300",
+    verifying: "bg-cyan-500/20 text-cyan-300",
     completed: "bg-emerald-500/20 text-emerald-300",
     failed: "bg-rose-500/20 text-rose-300",
   };

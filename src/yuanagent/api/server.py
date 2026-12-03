@@ -32,6 +32,10 @@ class ApprovePlanRequest(BaseModel):
     subtasks: list[SubTask] | None = None
 
 
+class FollowUpRequest(BaseModel):
+    question: str = Field(..., min_length=2, max_length=500)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     store = StateStore(cfg.db_path)
@@ -119,6 +123,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         _spawn(orchestrator.approve_and_resume(session_id, updated_subtasks=req.subtasks))
         return {"session_id": session_id, "status": "resumed"}
+
+    @api.post("/api/research/{session_id}/followup")
+    async def start_followup(session_id: str, req: FollowUpRequest) -> dict[str, Any]:
+        session = await store.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if session.status != "completed":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Follow-up requires a completed session (current: '{session.status}').",
+            )
+        # Mark researching synchronously before returning so SSE stream won't exit immediately
+        session.status = "researching"
+        await store.save_session(session)
+        _spawn(orchestrator.run_followup(session_id, req.question.strip()))
+        return {
+            "session_id": session_id,
+            "status": "followup_started",
+            "stream_url": f"/api/research/{session_id}/stream",
+        }
 
     @api.get("/api/research/{session_id}/traces")
     async def get_traces(session_id: str) -> dict[str, Any]:

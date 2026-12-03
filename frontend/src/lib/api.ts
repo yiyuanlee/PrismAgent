@@ -47,6 +47,16 @@ export async function approvePlan(
   });
 }
 
+export async function startFollowUp(
+  sessionId: string,
+  question: string
+): Promise<{ session_id: string; status: string; stream_url: string }> {
+  return apiFetch(`/api/research/${sessionId}/followup`, {
+    method: "POST",
+    body: JSON.stringify({ question }),
+  });
+}
+
 export async function getTraces(sessionId: string): Promise<TracesResponse> {
   return apiFetch<TracesResponse>(`/api/research/${sessionId}/traces`);
 }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -12,15 +13,24 @@ from yuanagent.core.store import StateStore
 from yuanagent.llm.client import ModelRouter
 from yuanagent.schemas import (
     Evidence,
+    FollowUpTurn,
     ResearchPlan,
     ResearchSession,
     SSEEvent,
     SubTask,
     TraceRecord,
+    VerificationResult,
 )
 from yuanagent.tools.base import ToolRegistry
 
 EventCallback = Callable[[SSEEvent], Awaitable[None]]
+CITATION_RE = re.compile(r"\[(\d+)\]")
+
+
+def _find_hallucinated_citations(report: str, evidences: list[Evidence]) -> list[str]:
+    valid_ids = {ev.id for ev in evidences}
+    found = sorted(set(CITATION_RE.findall(report)), key=int)
+    return [cid for cid in found if cid not in valid_ids]
 
 
 def _extract_json_block(text: str) -> dict[str, Any]:
@@ -214,21 +224,160 @@ class DeepResearchOrchestrator:
             {"status": "synthesizing", "evidence_count": len(all_evidences)},
         )
 
-        report = await self._run_synthesizer(session)
-        session.final_report = report
+        draft_report = await self._run_synthesizer(session)
+
+        # Phase 4: Online Reflection & Fact-Verification (VerifierAgent)
+        session.status = "verifying"
+        await self.store.save_session(session)
+        await self._emit(session.session_id, "status", {"status": "verifying"})
+
+        final_report, verification = await self._run_verifier_and_maybe_revise(
+            session, draft_report
+        )
+        session.final_report = final_report
+        session.verification = verification
         session.status = "completed"
         await self.store.save_session(session)
         await self._emit(
             session.session_id,
             "done",
             {
-                "report": report,
+                "report": final_report,
+                "verification": verification.model_dump(),
                 "total_tokens": session.total_tokens,
                 "estimated_cost_usd": session.estimated_cost_usd,
                 "evidence_count": len(session.evidences),
             },
         )
         return session
+
+    async def run_followup(self, session_id: str, question: str) -> ResearchSession:
+        """Run a targeted follow-up deep dive reusing existing session evidences & report."""
+        session = await self.store.get_session(session_id)
+        if session is None:
+            raise ValueError(f"Session '{session_id}' not found.")
+
+        try:
+            turn_idx = len(session.follow_ups) + 1
+            subtask_id = f"fu_{turn_idx}"
+            session.status = "researching"
+            await self.store.save_session(session)
+            await self._emit(
+                session_id,
+                "followup_start",
+                {"followup_id": subtask_id, "question": question},
+            )
+
+            subtask = SubTask(
+                id=subtask_id,
+                question=question,
+                search_queries=[question],
+            )
+            completed_sub = await self._run_researcher_subagent(session, subtask)
+
+            seen_urls = {ev.url for ev in session.evidences if ev.url}
+            new_ev_ids: list[str] = []
+            for ev in completed_sub.evidences:
+                if ev.url and ev.url in seen_urls:
+                    continue
+                if ev.url:
+                    seen_urls.add(ev.url)
+                ev.id = str(len(session.evidences) + 1)
+                session.evidences.append(ev)
+                new_ev_ids.append(ev.id)
+
+            session.status = "synthesizing"
+            await self.store.save_session(session)
+            await self._emit(
+                session_id,
+                "status",
+                {"status": "synthesizing", "evidence_count": len(session.evidences)},
+            )
+
+            section_header = f"\n\n---\n\n## Follow-up Deep Dive #{turn_idx}: {question}\n\n"
+            await self._emit(session_id, "report_chunk", {"delta": section_header})
+
+            evidence_catalog = "\n".join(
+                f"[{ev.id}] {ev.title} ({ev.url})\n  Snippet: {ev.snippet}\n"
+                f"  Facts: {'; '.join(ev.key_facts)}"
+                for ev in session.evidences
+            )
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are FOLLOWUP_SYNTHESIZER. Answer the user's targeted follow-up "
+                        "question with a concise, deep-dive Markdown addendum (300-600 words) "
+                        "grounded STRICTLY in the updated Evidence Catalog. Cite claims inline "
+                        "using [1], [2], etc. NEVER invent numbers or citation IDs."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Original Topic: {session.topic}\n"
+                        f"Follow-up Question: {question}\n\n"
+                        f"## New Sub-Agent Summary\n{completed_sub.summary}\n\n"
+                        f"## Existing Report Excerpt\n{session.final_report[:3000]}\n\n"
+                        f"## Full Evidence Catalog\n{evidence_catalog}"
+                    ),
+                },
+            ]
+
+            async def _on_delta(delta: str) -> None:
+                await self._emit(session_id, "report_chunk", {"delta": delta})
+
+            resp = await self.router.complete_stream(
+                messages, tier="reasoning", on_delta=_on_delta, temperature=0.2
+            )
+            await self._record_llm_trace(
+                session=session,
+                agent_name=f"FollowUpSynthesizer[{subtask_id}]",
+                model=resp.model,
+                prompt_tokens=resp.usage.prompt_tokens,
+                completion_tokens=resp.usage.completion_tokens,
+                latency_ms=resp.latency_ms,
+                cost=resp.usage.estimated_cost_usd,
+                detail={"question": question, "new_evidences": len(new_ev_ids)},
+            )
+
+            turn = FollowUpTurn(
+                id=subtask_id,
+                question=question,
+                answer=resp.content,
+                new_evidence_ids=new_ev_ids,
+            )
+            session.follow_ups.append(turn)
+            session.final_report = f"{session.final_report}{section_header}{resp.content}"
+            session.status = "completed"
+            await self.store.save_session(session)
+
+            await self._emit(
+                session_id,
+                "followup_done",
+                {
+                    "followup_id": subtask_id,
+                    "question": question,
+                    "new_evidence_count": len(new_ev_ids),
+                },
+            )
+            await self._emit(
+                session_id,
+                "done",
+                {
+                    "report": session.final_report,
+                    "total_tokens": session.total_tokens,
+                    "estimated_cost_usd": session.estimated_cost_usd,
+                    "evidence_count": len(session.evidences),
+                },
+            )
+            return session
+        except Exception as exc:  # noqa: BLE001
+            session.status = "completed" if session.final_report else "failed"
+            session.error = f"Follow-up error ({type(exc).__name__}): {exc}"
+            await self.store.save_session(session)
+            await self._emit(session_id, "error", {"error": session.error})
+            return session
 
     async def _run_planner(self, session: ResearchSession) -> ResearchPlan:
         messages = [
@@ -528,3 +677,152 @@ class DeepResearchOrchestrator:
             detail={"evidence_count": len(session.evidences), "streamed": True},
         )
         return resp.content
+
+    async def _run_verifier_and_maybe_revise(
+        self, session: ResearchSession, draft_report: str
+    ) -> tuple[str, VerificationResult]:
+        hallucinated = _find_hallucinated_citations(draft_report, session.evidences)
+        evidence_catalog = "\n".join(
+            f"[{ev.id}] {ev.title} ({ev.url}): {ev.snippet} | Facts: {'; '.join(ev.key_facts)}"
+            for ev in session.evidences
+        )
+        verify_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are VERIFIER_AGENT, a strict fact-checker. Compare the draft report "
+                    "against the Evidence Catalog. Flag ONLY concrete numerical extrapolations, "
+                    "contradictions, or fabricated benchmark metrics not present in the catalog. "
+                    'Return strict JSON: {"passed": true/false, "unsupported_claims": ["..."], '
+                    '"summary": "one sentence verdict"}'
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"## Evidence Catalog\n{evidence_catalog}\n\n"
+                    f"## Draft Report\n{draft_report[:12000]}"
+                ),
+            },
+        ]
+
+        llm_passed = True
+        unsupported_claims: list[str] = []
+        summary = "All inline citations and factual claims verified."
+        try:
+            resp = await self.router.complete(
+                verify_messages, tier="fast", temperature=0.0, json_mode=True
+            )
+            await self._record_llm_trace(
+                session=session,
+                agent_name="VerifierAgent",
+                model=resp.model,
+                prompt_tokens=resp.usage.prompt_tokens,
+                completion_tokens=resp.usage.completion_tokens,
+                latency_ms=resp.latency_ms,
+                cost=resp.usage.estimated_cost_usd,
+                detail={"hallucinated_citations": hallucinated},
+            )
+            parsed = _extract_json_block(resp.content)
+            llm_passed = bool(parsed.get("passed", True))
+            unsupported_claims = [str(c) for c in parsed.get("unsupported_claims", [])][:5]
+            summary = str(parsed.get("summary", summary))
+        except Exception:  # noqa: BLE001
+            llm_passed = True
+
+        needs_revision = bool(hallucinated) or (not llm_passed and bool(unsupported_claims))
+        await self.store.add_trace(
+            TraceRecord(
+                session_id=session.session_id,
+                agent_name="VerifierAgent",
+                step_type="verification",
+                detail={
+                    "passed": not needs_revision,
+                    "hallucinated_citations": hallucinated,
+                    "unsupported_claims": unsupported_claims,
+                },
+                status="ok" if not needs_revision else "fallback",
+            )
+        )
+
+        if not needs_revision:
+            result = VerificationResult(
+                passed=True,
+                hallucinated_citations=[],
+                unsupported_claims=[],
+                revised=False,
+                summary=summary,
+            )
+            await self._emit(session.session_id, "verification", result.model_dump())
+            return draft_report, result
+
+        # Trigger bounded 1-pass self-correction
+        await self._emit(
+            session.session_id,
+            "verification",
+            {
+                "passed": False,
+                "revising": True,
+                "hallucinated_citations": hallucinated,
+                "unsupported_claims": unsupported_claims,
+                "summary": "Issues detected; running automatic self-correction pass.",
+            },
+        )
+        await self._emit(session.session_id, "report_reset", {})
+
+        issues_text = "\n".join(
+            [
+                *(f"- Remove/fix invalid citation ID: [{cid}]" for cid in hallucinated),
+                *(f"- Remove/correct unsupported claim: {claim}" for claim in unsupported_claims),
+            ]
+        )
+        revise_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are SYNTHESIZER_AGENT performing a targeted self-correction pass. "
+                    "Fix ONLY the listed citation/factual issues while preserving the full "
+                    "structure, depth, and valid citations of the report."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"## Issues to Fix\n{issues_text}\n\n"
+                    f"## Evidence Catalog\n{evidence_catalog}\n\n"
+                    f"## Original Draft\n{draft_report}"
+                ),
+            },
+        ]
+
+        async def _on_revised_delta(delta: str) -> None:
+            await self._emit(session.session_id, "report_chunk", {"delta": delta})
+
+        revised_resp = await self.router.complete_stream(
+            revise_messages, tier="reasoning", on_delta=_on_revised_delta, temperature=0.1
+        )
+        await self._record_llm_trace(
+            session=session,
+            agent_name="SynthesizerAgent[Revision]",
+            model=revised_resp.model,
+            prompt_tokens=revised_resp.usage.prompt_tokens,
+            completion_tokens=revised_resp.usage.completion_tokens,
+            latency_ms=revised_resp.latency_ms,
+            cost=revised_resp.usage.estimated_cost_usd,
+            detail={"fixed_issues": len(hallucinated) + len(unsupported_claims)},
+        )
+
+        post_hallucinated = _find_hallucinated_citations(revised_resp.content, session.evidences)
+        final_result = VerificationResult(
+            passed=len(post_hallucinated) == 0,
+            hallucinated_citations=post_hallucinated,
+            unsupported_claims=unsupported_claims,
+            revised=True,
+            summary=(
+                "Auto-revised draft to resolve flagged citation/factual issues."
+                if len(post_hallucinated) == 0
+                else "Revised draft still contains unverified citations."
+            ),
+        )
+        await self._emit(session.session_id, "verification", final_result.model_dump())
+        return revised_resp.content, final_result

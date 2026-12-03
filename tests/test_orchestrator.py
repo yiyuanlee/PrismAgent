@@ -128,3 +128,59 @@ async def test_fastapi_endpoints(test_settings: Settings) -> None:
         traces_resp = await client.get(f"/api/research/{session_id}/traces")
         assert traces_resp.status_code == 200
         assert traces_resp.json()["summary"]["llm_calls"] > 0
+
+
+async def test_online_verifier_and_followup_deep_dive(test_settings: Settings) -> None:
+    store = StateStore(test_settings.db_path)
+    await store.init()
+    router = build_llm_router(test_settings)
+    tools = build_default_tool_registry(test_settings)
+    orchestrator = DeepResearchOrchestrator(test_settings, router, tools, store)
+
+    session = await orchestrator.create_session("AI Agent Sandboxing", require_approval=False)
+    final = await orchestrator.run_until_pause_or_done(session.session_id)
+
+    assert final.status == "completed"
+    assert final.verification is not None
+    assert final.verification.passed is True
+    assert final.verification.revised is False
+
+    traces = await store.get_traces(session.session_id)
+    assert any(t.step_type == "verification" for t in traces)
+
+    # Trigger targeted Follow-up Deep Dive
+    updated = await orchestrator.run_followup(
+        session.session_id, "Compare Firecracker vs Docker cold start latency"
+    )
+    assert updated.status == "completed"
+    assert len(updated.follow_ups) == 1
+    assert "Follow-up Deep Dive #1" in updated.final_report
+    assert "Targeted Deep-Dive Findings" in updated.final_report
+
+
+async def test_verifier_triggers_self_correction_on_hallucinated_citation(
+    test_settings: Settings,
+) -> None:
+    class HallucinatingMockClient(MockLLMClient):
+        async def chat(self, messages, model, tools=None, temperature=0.2, json_mode=False):  # type: ignore[override]
+            sys_prompt = messages[0].get("content", "") if messages else ""
+            if "SYNTHESIZER_AGENT" in sys_prompt and "self-correction" not in sys_prompt:
+                resp = await super().chat(messages, model, tools, temperature, json_mode)
+                resp.content += "\nUnsupported fabricated claim [99]."
+                return resp
+            return await super().chat(messages, model, tools, temperature, json_mode)
+
+    store = StateStore(test_settings.db_path)
+    await store.init()
+    router = ModelRouter(HallucinatingMockClient(), "mock-fast", "mock-reasoning")
+    tools = build_default_tool_registry(test_settings)
+    orchestrator = DeepResearchOrchestrator(test_settings, router, tools, store)
+
+    session = await orchestrator.create_session("Citation Grounding", require_approval=False)
+    final = await orchestrator.run_until_pause_or_done(session.session_id)
+
+    assert final.status == "completed"
+    assert final.verification is not None
+    assert final.verification.revised is True
+    assert final.verification.passed is True
+    assert "[99]" not in final.final_report
