@@ -1,5 +1,7 @@
 # PrismAgent — Multi-Agent Deep Research Engine
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/yiyuanlee-prismagent-uhp948?v=b59d1f83ffe543c09d43d4355929bbaf)](https://m8ven.ai/mcp/yiyuanlee-prismagent-uhp948?s=readme)
+
 A production-grade, framework-free **Multi-Agent Deep Research Platform** built with **Python (FastAPI + asyncio + SQLite + SSE)** and **Next.js (TypeScript + Tailwind CSS)**, demonstrating industrial Agentic Engineering patterns:
 
 - **Orchestrator-Worker Multi-Agent Architecture**: `PlannerAgent` → parallel `ResearcherSubAgent`s with isolated contexts → `SynthesizerAgent` with strict `[1]`, `[2]` citation traceability.
