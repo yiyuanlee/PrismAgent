@@ -9,14 +9,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
 from judge import audit_citations, evaluate_report_with_judge
 from run_eval import compare_reports
 
-from yuanagent.llm.client import (
+from prismagent.llm.client import (
     MockLLMClient,
     ModelRouter,
     OpenAICompatibleClient,
     ThinkTagStreamFilter,
     is_reasoning_only_model,
 )
-from yuanagent.schemas import Evidence
+from prismagent.schemas import Evidence
 
 
 def test_reasoning_model_payload_sanitization() -> None:

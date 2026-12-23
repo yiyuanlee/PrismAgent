@@ -4,9 +4,9 @@ import json
 import sys
 from pathlib import Path
 
-from yuanagent.mcp.client import MCPManager, MCPServerConfig
-from yuanagent.schemas import ToolCallRequest
-from yuanagent.tools.base import ToolRegistry
+from prismagent.mcp.client import MCPManager, MCPServerConfig
+from prismagent.schemas import ToolCallRequest
+from prismagent.tools.base import ToolRegistry
 
 
 async def test_mcp_stdio_server_and_dynamic_client_roundtrip(tmp_path: Path) -> None:
@@ -17,10 +17,10 @@ async def test_mcp_stdio_server_and_dynamic_client_roundtrip(tmp_path: Path) -> 
     cfg = MCPServerConfig(
         name="prism",
         command=sys.executable,
-        args=["-m", "yuanagent.mcp.server"],
+        args=["-m", "prismagent.mcp.server"],
         env={
-            "YUAN_LLM_PROVIDER": "mock",
-            "YUAN_ARTIFACTS_DIR": str(tmp_path / "mcp_artifacts"),
+            "PRISM_LLM_PROVIDER": "mock",
+            "PRISM_ARTIFACTS_DIR": str(tmp_path / "mcp_artifacts"),
         },
     )
 

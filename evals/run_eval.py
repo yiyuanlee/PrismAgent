@@ -14,11 +14,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from judge import audit_citations, evaluate_report_with_judge
 
-from yuanagent.agents.orchestrator import DeepResearchOrchestrator
-from yuanagent.config import Settings, get_settings
-from yuanagent.core.store import StateStore
-from yuanagent.llm.client import ModelRouter, build_llm_router
-from yuanagent.tools.research_tools import build_default_tool_registry
+from prismagent.agents.orchestrator import DeepResearchOrchestrator
+from prismagent.config import Settings, get_settings
+from prismagent.core.store import StateStore
+from prismagent.llm.client import ModelRouter, build_llm_router
+from prismagent.tools.research_tools import build_default_tool_registry
 
 
 def percentile(values: list[float], pct: float) -> float:

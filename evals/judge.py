@@ -6,8 +6,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from yuanagent.llm.client import ModelRouter
-from yuanagent.schemas import Evidence
+from prismagent.llm.client import ModelRouter
+from prismagent.schemas import Evidence
 
 CITATION_RE = re.compile(r"\[(\d+)\]")
 

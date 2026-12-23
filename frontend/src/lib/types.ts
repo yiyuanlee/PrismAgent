@@ -1,3 +1,7 @@
+// =====================================================================
+// v1 Deep Research Types (Preserved)
+// =====================================================================
+
 export type SessionStatus =
   | "created"
   | "planning"
@@ -98,6 +102,7 @@ export interface TracesResponse {
     compactions: number;
     guardrails: number;
     total_tokens: number;
+    cached_tokens?: number;
     estimated_cost_usd: number;
   };
   traces: TraceRecord[];
@@ -108,4 +113,144 @@ export interface LiveEventItem {
   event: string;
   data: Record<string, unknown>;
   receivedAt: string;
+}
+
+// =====================================================================
+// v2 Antigravity / Codex Workspace Console Types
+// =====================================================================
+
+export type RiskLevel = "read" | "write" | "exec" | "network";
+export type ApprovalMode = "suggest" | "auto-edit" | "full-auto";
+export type SessionMode = "code" | "plan" | "research";
+export type AgentSessionStatus =
+  | "idle"
+  | "running"
+  | "awaiting_approval"
+  | "cancelled"
+  | "failed";
+export type ApprovalDecision = "approve" | "approve_session" | "reject";
+
+export interface HealthInfo {
+  status: string;
+  version: string;
+  provider: string;
+  fast_model?: string;
+  reasoning_model?: string;
+  sandbox: string;
+  workspace: string;
+}
+
+export interface ToolMetadata {
+  name: string;
+  description: string;
+  source: string;
+  risk_level: RiskLevel;
+  is_concurrency_safe: boolean;
+}
+
+export interface WorkspaceEntry {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  depth: number;
+}
+
+export interface WorkspaceFilesResponse {
+  workspace_root: string;
+  workspace_name: string;
+  entries: WorkspaceEntry[];
+}
+
+export interface WorkspaceFileContent {
+  path: string;
+  size_bytes: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface PlanStep {
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped" | "failed";
+}
+
+export interface PendingApproval {
+  call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  risk_level: RiskLevel;
+  reason: string;
+  preview_diff?: string | null;
+  created_at: string;
+}
+
+export interface AgentMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  name?: string;
+  tool_call_id?: string;
+  tool_calls?: Array<{
+    id: string;
+    type: string;
+    function: { name: string; arguments: string };
+  }>;
+}
+
+export interface AgentSession {
+  session_id: string;
+  title: string;
+  workspace_root: string;
+  mode: SessionMode;
+  approval_mode: ApprovalMode;
+  status: AgentSessionStatus;
+  messages: AgentMessage[];
+  plan_steps: PlanStep[];
+  session_allowlist: string[];
+  pending_approvals: PendingApproval[];
+  active_checkpoint_id?: string | null;
+  total_tokens: number;
+  cached_tokens: number;
+  estimated_cost_usd: number;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentSessionSummary {
+  session_id: string;
+  title: string;
+  workspace_root: string;
+  mode: SessionMode;
+  approval_mode: ApprovalMode;
+  status: AgentSessionStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentEventRecord {
+  id: number;
+  event: string;
+  session_id: string;
+  data: Record<string, unknown>;
+  timestamp: string;
+}
+
+export interface AgentDiffResponse {
+  session_id: string;
+  checkpoint_id: string | null;
+  diff: string;
+}
+
+export interface TerminalChunk {
+  id: string;
+  stream: "stdout" | "stderr" | "system";
+  text: string;
+  timestamp: string;
+}
+
+export interface SubagentActivity {
+  subagent_id: string;
+  role: string;
+  status: string;
+  prompt?: string;
+  summary?: string;
 }

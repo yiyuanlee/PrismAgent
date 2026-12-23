@@ -171,6 +171,11 @@ export function ReportViewer({
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
                 components={{
+                  table: ({ children, ...props }) => (
+                    <div className="markdown-table-wrap">
+                      <table {...props}>{children}</table>
+                    </div>
+                  ),
                   a: ({ href, children }) => {
                     if (href?.startsWith("#cite-")) {
                       const citeId = href.replace("#cite-", "");

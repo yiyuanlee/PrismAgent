@@ -2,8 +2,8 @@
   "servers": [
     {
       "name": "prism_research",
-      "command": "uv",
-      "args": ["run", "python", "-m", "yuanagent.mcp.server"],
+      "command": "python",
+      "args": ["-m", "prismagent.mcp.server"],
       "env": {}
     }
   ]

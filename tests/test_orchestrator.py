@@ -5,14 +5,14 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from yuanagent.agents.orchestrator import DeepResearchOrchestrator
-from yuanagent.api.server import create_app
-from yuanagent.config import Settings
-from yuanagent.core.context import ContextManager, DoomLoopDetector
-from yuanagent.core.store import StateStore
-from yuanagent.llm.client import MockLLMClient, ModelRouter, build_llm_router
-from yuanagent.schemas import ToolCallRequest
-from yuanagent.tools.research_tools import build_default_tool_registry
+from prismagent.agents.orchestrator import DeepResearchOrchestrator
+from prismagent.api.server import create_app
+from prismagent.config import Settings
+from prismagent.core.context import ContextManager, DoomLoopDetector
+from prismagent.core.store import StateStore
+from prismagent.llm.client import MockLLMClient, ModelRouter, build_llm_router
+from prismagent.schemas import ToolCallRequest
+from prismagent.tools.research_tools import build_default_tool_registry
 
 
 @pytest.fixture

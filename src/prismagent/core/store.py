@@ -1,0 +1,425 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from prismagent.schemas import (
+    AgentEvent,
+    AgentSession,
+    CheckpointRecord,
+    ResearchSession,
+    TraceRecord,
+    utc_now_iso,
+)
+
+
+class StateStore:
+    """
+    Async SQLite store (WAL mode) for:
+      - v1 Deep Research sessions & traces
+      - v2 AgentRuntime sessions, persisted event log (SSE replay), and workspace checkpoints
+    """
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+
+    async def init(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA journal_mode=WAL")
+            # v1 tables
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT PRIMARY KEY,
+                    topic TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS traces (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    step_type TEXT NOT NULL,
+                    model TEXT,
+                    detail_json TEXT NOT NULL,
+                    prompt_tokens INTEGER DEFAULT 0,
+                    completion_tokens INTEGER DEFAULT 0,
+                    latency_ms REAL DEFAULT 0.0,
+                    estimated_cost_usd REAL DEFAULT 0.0,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id)"
+            )
+
+            # v2 tables
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS agent_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    approval_mode TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS session_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_session ON session_events(session_id, id)"
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS checkpoints (
+                    checkpoint_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    ref_value TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id)"
+            )
+            await db.commit()
+
+    # =====================================================================
+    # v1 Research Session & Trace Methods
+    # =====================================================================
+
+    async def save_session(self, session: ResearchSession) -> None:
+        session.updated_at = utc_now_iso()
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO sessions (session_id, topic, status, payload_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    status = excluded.status,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    session.session_id,
+                    session.topic,
+                    session.status,
+                    session.model_dump_json(),
+                    session.created_at,
+                    session.updated_at,
+                ),
+            )
+            await db.commit()
+
+    async def get_session(self, session_id: str) -> ResearchSession | None:
+        async with (
+            aiosqlite.connect(self.db_path) as db,
+            db.execute(
+                "SELECT payload_json FROM sessions WHERE session_id = ?", (session_id,)
+            ) as cursor,
+        ):
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            return ResearchSession.model_validate_json(row[0])
+
+    async def list_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
+        async with (
+            aiosqlite.connect(self.db_path) as db,
+            db.execute(
+                """
+                SELECT session_id, topic, status, created_at, updated_at
+                FROM sessions ORDER BY updated_at DESC LIMIT ?
+                """,
+                (limit,),
+            ) as cursor,
+        ):
+            rows = await cursor.fetchall()
+            return [
+                {
+                    "session_id": r[0],
+                    "topic": r[1],
+                    "status": r[2],
+                    "created_at": r[3],
+                    "updated_at": r[4],
+                }
+                for r in rows
+            ]
+
+    async def add_trace(self, trace: TraceRecord) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO traces (
+                    session_id, agent_name, step_type, model, detail_json,
+                    prompt_tokens, completion_tokens, latency_ms, estimated_cost_usd,
+                    status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trace.session_id,
+                    trace.agent_name,
+                    trace.step_type,
+                    trace.model,
+                    json.dumps(trace.detail, ensure_ascii=False),
+                    trace.prompt_tokens,
+                    trace.completion_tokens,
+                    trace.latency_ms,
+                    trace.estimated_cost_usd,
+                    trace.status,
+                    trace.created_at,
+                ),
+            )
+            await db.commit()
+
+    async def get_traces(self, session_id: str) -> list[TraceRecord]:
+        async with (
+            aiosqlite.connect(self.db_path) as db,
+            db.execute(
+                """
+                SELECT session_id, agent_name, step_type, model, detail_json,
+                       prompt_tokens, completion_tokens, latency_ms, estimated_cost_usd,
+                       status, created_at
+                FROM traces WHERE session_id = ? ORDER BY id ASC
+                """,
+                (session_id,),
+            ) as cursor,
+        ):
+            rows = await cursor.fetchall()
+            return [
+                TraceRecord(
+                    session_id=r[0],
+                    agent_name=r[1],
+                    step_type=r[2],
+                    model=r[3],
+                    detail=json.loads(r[4]),
+                    prompt_tokens=r[5],
+                    completion_tokens=r[6],
+                    latency_ms=r[7],
+                    estimated_cost_usd=r[8],
+                    status=r[9],
+                    created_at=r[10],
+                )
+                for r in rows
+            ]
+
+    # =====================================================================
+    # v2 AgentSession, Event Sourcing & Checkpoints
+    # =====================================================================
+
+    async def save_agent_session(self, session: AgentSession) -> None:
+        session.updated_at = utc_now_iso()
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO agent_sessions (
+                    session_id, title, workspace_root, mode, approval_mode,
+                    status, payload_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    title = excluded.title,
+                    mode = excluded.mode,
+                    approval_mode = excluded.approval_mode,
+                    status = excluded.status,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    session.session_id,
+                    session.title,
+                    session.workspace_root,
+                    session.mode,
+                    session.approval_mode,
+                    session.status,
+                    session.model_dump_json(),
+                    session.created_at,
+                    session.updated_at,
+                ),
+            )
+            await db.commit()
+
+    async def get_agent_session(self, session_id: str) -> AgentSession | None:
+        async with (
+            aiosqlite.connect(self.db_path) as db,
+            db.execute(
+                "SELECT payload_json FROM agent_sessions WHERE session_id = ?", (session_id,)
+            ) as cursor,
+        ):
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            return AgentSession.model_validate_json(row[0])
+
+    async def list_agent_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
+        async with (
+            aiosqlite.connect(self.db_path) as db,
+            db.execute(
+                """
+                SELECT session_id, title, workspace_root, mode, approval_mode,
+                       status, created_at, updated_at
+                FROM agent_sessions ORDER BY updated_at DESC LIMIT ?
+                """,
+                (limit,),
+            ) as cursor,
+        ):
+            rows = await cursor.fetchall()
+            return [
+                {
+                    "session_id": r[0],
+                    "title": r[1],
+                    "workspace_root": r[2],
+                    "mode": r[3],
+                    "approval_mode": r[4],
+                    "status": r[5],
+                    "created_at": r[6],
+                    "updated_at": r[7],
+                }
+                for r in rows
+            ]
+
+    async def append_event(
+        self, session_id: str, event_type: str, data: dict[str, Any]
+    ) -> AgentEvent:
+        now = utc_now_iso()
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                INSERT INTO session_events (session_id, event_type, data_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (session_id, event_type, json.dumps(data, ensure_ascii=False), now),
+            )
+            event_id = int(cursor.lastrowid or 0)
+            await db.commit()
+        return AgentEvent(
+            id=event_id,
+            event=event_type,
+            session_id=session_id,
+            data=data,
+            timestamp=now,
+        )
+
+    async def get_events_after(
+        self, session_id: str, last_event_id: int = 0, limit: int = 500
+    ) -> list[AgentEvent]:
+        async with (
+            aiosqlite.connect(self.db_path) as db,
+            db.execute(
+                """
+                SELECT id, session_id, event_type, data_json, created_at
+                FROM session_events
+                WHERE session_id = ? AND id > ?
+                ORDER BY id ASC LIMIT ?
+                """,
+                (session_id, last_event_id, limit),
+            ) as cursor,
+        ):
+            rows = await cursor.fetchall()
+            return [
+                AgentEvent(
+                    id=int(r[0]),
+                    session_id=r[1],
+                    event=r[2],
+                    data=json.loads(r[3]),
+                    timestamp=r[4],
+                )
+                for r in rows
+            ]
+
+    async def save_checkpoint(self, ckpt: CheckpointRecord) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO checkpoints (
+                    checkpoint_id, session_id, workspace_root, backend, ref_value, label, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ckpt.checkpoint_id,
+                    ckpt.session_id,
+                    ckpt.workspace_root,
+                    ckpt.backend,
+                    ckpt.ref_value,
+                    ckpt.label,
+                    ckpt.created_at,
+                ),
+            )
+            await db.commit()
+
+    async def get_checkpoint(self, checkpoint_id: str) -> CheckpointRecord | None:
+        async with (
+            aiosqlite.connect(self.db_path) as db,
+            db.execute(
+                """
+                SELECT checkpoint_id, session_id, workspace_root, backend, ref_value, label, created_at
+                FROM checkpoints WHERE checkpoint_id = ?
+                """,
+                (checkpoint_id,),
+            ) as cursor,
+        ):
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            return CheckpointRecord(
+                checkpoint_id=row[0],
+                session_id=row[1],
+                workspace_root=row[2],
+                backend=row[3],
+                ref_value=row[4],
+                label=row[5],
+                created_at=row[6],
+            )
+
+    async def list_checkpoints(self, session_id: str) -> list[CheckpointRecord]:
+        async with (
+            aiosqlite.connect(self.db_path) as db,
+            db.execute(
+                """
+                SELECT checkpoint_id, session_id, workspace_root, backend, ref_value, label, created_at
+                FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC
+                """,
+                (session_id,),
+            ) as cursor,
+        ):
+            rows = await cursor.fetchall()
+            return [
+                CheckpointRecord(
+                    checkpoint_id=r[0],
+                    session_id=r[1],
+                    workspace_root=r[2],
+                    backend=r[3],
+                    ref_value=r[4],
+                    label=r[5],
+                    created_at=r[6],
+                )
+                for r in rows
+            ]

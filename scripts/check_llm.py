@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
-from yuanagent.config import get_settings
-from yuanagent.llm.client import build_llm_router
+from prismagent.config import get_settings
+from prismagent.llm.client import build_llm_router
 
 
 async def main() -> None:

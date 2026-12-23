@@ -2,62 +2,242 @@
 
 :root {
   color-scheme: dark;
+  /* Givenchy Haute Couture × Codex Palette */
+  --bg-obsidian: #0a0a0a;
+  --bg-noir: #0e0e0d;
+  --bg-velvet: #141413;
+  --bg-hover: #1b1a18;
+  --border-hairline: #22211f;
+  --border-strong: #32302c;
+  --ink-ivory: #f5f3ee;
+  --ink-silk: #ccc8bf;
+  --ink-stone: #858078;
+  --ink-ash: #59554f;
+  --accent-champagne: #c4a97d;
+  --accent-lerouge: #a61c28;
+  --accent-lerouge-bright: #d45b66;
+  --accent-sage: #6fae8a;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #292724 transparent;
 }
 
 body {
-  background-color: #090b10;
-  color: #e6eaf2;
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background-color: var(--bg-obsidian);
+  color: var(--ink-ivory);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-editorial {
+  font-family: "Didot", "Bodoni MT", "Iowan Old Style", "Georgia", "Times New Roman", serif;
+}
+
+.font-mono-code {
+  font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Editorial Markdown Typography (Borderless Codex Reading Flow) */
+.markdown-body {
+  color: var(--ink-silk);
+  font-size: 0.9rem;
+  line-height: 1.72;
 }
 
 .markdown-body h1 {
-  font-size: 1.5rem;
-  font-weight: 700;
-  margin-bottom: 0.75rem;
-  color: #f8fafc;
+  font-family: "Didot", "Georgia", serif;
+  font-size: 1.45rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  margin-top: 0.25rem;
+  margin-bottom: 0.85rem;
+  color: var(--ink-ivory);
 }
+
 .markdown-body h2 {
-  font-size: 1.15rem;
+  font-size: 1.02rem;
   font-weight: 600;
-  margin-top: 1.25rem;
-  margin-bottom: 0.5rem;
-  color: #e2e8f0;
-  border-bottom: 1px solid #1e293b;
-  padding-bottom: 0.25rem;
+  letter-spacing: 0.02em;
+  margin-top: 1.5rem;
+  margin-bottom: 0.65rem;
+  color: var(--ink-ivory);
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 0.35rem;
 }
+
 .markdown-body h3 {
-  font-size: 1rem;
+  font-size: 0.93rem;
   font-weight: 600;
-  margin-top: 1rem;
-  margin-bottom: 0.35rem;
-  color: #cbd5e1;
+  margin-top: 1.15rem;
+  margin-bottom: 0.4rem;
+  color: var(--ink-ivory);
 }
+
 .markdown-body p {
   margin-bottom: 0.75rem;
-  line-height: 1.7;
-  color: #cbd5e1;
+  color: var(--ink-silk);
 }
+
+.markdown-body p:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body strong {
+  color: var(--ink-ivory);
+  font-weight: 600;
+}
+
 .markdown-body ul,
 .markdown-body ol {
-  margin-left: 1.25rem;
+  margin-left: 1.2rem;
   margin-bottom: 0.75rem;
-  list-style-type: disc;
-  color: #cbd5e1;
+  color: var(--ink-silk);
 }
+
+.markdown-body ul {
+  list-style-type: disc;
+}
+
 .markdown-body ol {
   list-style-type: decimal;
 }
+
 .markdown-body li {
-  margin-bottom: 0.35rem;
+  margin-bottom: 0.3rem;
+  line-height: 1.65;
+}
+
+.markdown-body li::marker {
+  color: var(--ink-ash);
+}
+
+.markdown-body a {
+  color: var(--accent-champagne);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgba(196, 169, 125, 0.4);
+}
+
+.markdown-body a:hover {
+  text-decoration-color: var(--accent-champagne);
+}
+
+.markdown-body code {
+  background: #171614;
+  border: 1px solid #262421;
+  color: #e6dfd3;
+  padding: 0.08rem 0.36rem;
+  border-radius: 3px;
+  font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.82em;
+}
+
+.markdown-body pre {
+  background: #0e0e0d;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  margin: 0.85rem 0;
+}
+
+.markdown-body pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--ink-silk);
+  font-size: 0.81rem;
   line-height: 1.6;
 }
-.markdown-body a {
-  color: #60a5fa;
-  text-decoration: underline;
+
+.markdown-body blockquote {
+  border-left: 2px solid var(--accent-champagne);
+  background: #111110;
+  padding: 0.55rem 1rem;
+  margin: 0.85rem 0;
+  color: var(--ink-silk);
 }
-.markdown-body code {
-  background: #1e293b;
-  padding: 0.1rem 0.35rem;
-  border-radius: 0.25rem;
-  font-size: 0.85em;
+
+.markdown-body hr {
+  border: none;
+  border-top: 1px solid var(--border-hairline);
+  margin: 1.25rem 0;
+}
+
+/* Couture Editorial Table Styling */
+.markdown-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 1rem 0;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  background: #0d0d0c;
+}
+
+.markdown-body table {
+  width: 100%;
+  min-width: 540px;
+  border-collapse: collapse;
+  font-size: 0.83rem;
+  line-height: 1.62;
+}
+
+.markdown-body thead {
+  background: #141312;
+}
+
+.markdown-body th {
+  text-align: left;
+  font-weight: 600;
+  font-size: 0.74rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-ivory);
+  padding: 0.7rem 0.95rem;
+  border-bottom: 1px solid var(--border-strong);
+  border-right: 1px solid var(--border-hairline);
+  white-space: nowrap;
+}
+
+.markdown-body th:last-child,
+.markdown-body td:last-child {
+  border-right: none;
+}
+
+.markdown-body td {
+  text-align: left;
+  vertical-align: top;
+  color: var(--ink-silk);
+  padding: 0.7rem 0.95rem;
+  border-bottom: 1px solid #1b1a18;
+  border-right: 1px solid #1b1a18;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.markdown-body tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.markdown-body tbody tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.markdown-body tbody tr:hover {
+  background: rgba(196, 169, 125, 0.045);
+}
+
+.markdown-body td:first-child {
+  min-width: 7.5rem;
+  font-weight: 500;
+  color: var(--ink-ivory);
+}
+
+.markdown-body td code {
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
