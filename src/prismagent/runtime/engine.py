@@ -362,6 +362,7 @@ class AgentRuntime:
         session_id: str,
         mode: SessionMode | None = None,
         approval_mode: ApprovalMode | None = None,
+        title: str | None = None,
     ) -> AgentSession:
         session = await self.store.get_agent_session(session_id)
         if session is None:
@@ -370,8 +371,140 @@ class AgentRuntime:
             session.mode = mode
         if approval_mode is not None:
             session.approval_mode = approval_mode
+        if title is not None and title.strip():
+            session.title = title.strip()[:120]
         await self.store.save_agent_session(session)
         return session
+
+    async def delete_session(self, session_id: str) -> bool:
+        self.cancel(session_id)
+        session = await self.store.get_agent_session(session_id)
+        if session is None:
+            return False
+        if session.worktree_path:
+            wt_path = Path(session.worktree_path).resolve()
+            try:
+                await self.worktrees.remove(wt_path, branch=session.worktree_branch)
+            except (OSError, RuntimeError):
+                self._scoped_tools.pop(wt_path, None)
+            else:
+                self._scoped_tools.pop(wt_path, None)
+        return await self.store.delete_agent_session(session_id)
+
+    async def switch_workspace(self, new_root: Path) -> Path:
+        """Hot-switch the active primary workspace while preserving mounted MCP tools."""
+        resolved = new_root.expanduser().resolve()
+        if not resolved.exists() or not resolved.is_dir():
+            raise ValueError(f"Directory does not exist: '{resolved}'")
+
+        # Ensure outgoing workspace is always remembered in recent workspaces
+        await self.store.record_workspace(self.workspace_root)
+
+        # Preserve any live MCP tools mounted on current registry
+        mcp_extra = ToolRegistry(timeout_seconds=self.settings.tool_timeout_seconds)
+        for meta in self.tools.list_metadata():
+            if str(meta.get("source", "")).startswith("mcp:"):
+                t = self.tools.get(meta["name"])
+                if t is not None:
+                    mcp_extra.register(t)
+
+        self.workspace_root = resolved
+        self.settings.workspace_root = resolved
+        self.policy = PolicyEngine(
+            workspace_root=resolved,
+            sandbox_enabled=self.sandbox.name != "noop",
+        )
+        self.worktrees = WorktreeManager(resolved)
+        self.file_state = WorkspaceFileState()
+        self.tools = self._build_tool_registry(resolved, extra_tools=mcp_extra)
+        await self.store.record_workspace(resolved)
+        return resolved
+
+    async def generate_commit_message(self, session_id: str) -> str:
+        """Generate a concise Conventional Commit message from the session's current diff."""
+        _, diff_text, files = await self.get_diff_structured(session_id)
+        if not diff_text.strip():
+            raise ValueError("No workspace changes found to generate a commit message.")
+
+        file_summary = "\n".join(
+            f"- {f['path']} ({f['status']}, +{f['added']} -{f['removed']})" for f in files[:30]
+        )
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are PRISM_COMMIT_GEN. Write ONE concise Conventional Commit subject line "
+                    "(max 72 chars, e.g. 'feat(auth): handle token refresh timeout'). "
+                    "Return ONLY the commit message string without quotes or markdown fences."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Changed files:\n{file_summary}\n\nDiff excerpt:\n{diff_text[:8000]}",
+            },
+        ]
+        resp = await self.router.complete(messages, tier="fast", temperature=0.1)
+        line = resp.content.strip().splitlines()[0].strip("`\"' ")
+        return line[:120] or "chore: update workspace files"
+
+    async def create_pull_request(
+        self,
+        session_id: str,
+        title: str,
+        body: str = "",
+        base: str | None = None,
+    ) -> dict[str, str]:
+        """Push current feature/worktree branch and open a GitHub PR via `gh pr create`."""
+        import shutil
+
+        session = await self.store.get_agent_session(session_id)
+        if session is None:
+            raise ValueError(f"Session '{session_id}' not found.")
+        gh_bin = shutil.which("gh")
+        if not gh_bin:
+            raise RuntimeError("GitHub CLI (`gh`) is not installed or not on PATH.")
+
+        sess_root = Path(session.workspace_root).resolve()
+
+        async def _run(cmd: list[str]) -> tuple[int, str, str]:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(sess_root),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await proc.communicate()
+            return (
+                proc.returncode or 0,
+                out.decode("utf-8", errors="replace").strip(),
+                err.decode("utf-8", errors="replace").strip(),
+            )
+
+        code_br, branch, err_br = await _run(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+        if code_br != 0 or not branch:
+            raise RuntimeError(f"Unable to determine Git branch: {err_br}")
+        if branch in {"main", "master"}:
+            raise ValueError(
+                f"Currently on '{branch}'. Create a Worktree Thread or feature branch before opening a PR."
+            )
+
+        # Ensure branch is pushed to origin
+        code_push, _, err_push = await _run(
+            ["git", "-c", "http.version=HTTP/1.1", "push", "-u", "origin", branch]
+        )
+        if code_push != 0:
+            raise RuntimeError(f"git push failed: {err_push}")
+
+        pr_cmd = [gh_bin, "pr", "create", "--title", title.strip(), "--body", body.strip() or "Created by PrismAgent."]
+        if base:
+            pr_cmd.extend(["--base", base.strip()])
+        code_pr, out_pr, err_pr = await _run(pr_cmd)
+        if code_pr != 0:
+            raise RuntimeError(f"gh pr create failed: {err_pr or out_pr}")
+
+        pr_url = out_pr.splitlines()[-1].strip() if out_pr else ""
+        await self._emit(session_id, "pr_created", {"branch": branch, "title": title, "url": pr_url})
+        return {"branch": branch, "title": title.strip(), "url": pr_url}
 
     async def compact_session(self, session_id: str) -> dict[str, Any]:
         session = await self.store.get_agent_session(session_id)

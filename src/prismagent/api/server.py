@@ -130,6 +130,16 @@ class CommitWorkspaceRequest(BaseModel):
     paths: list[str] | None = None
 
 
+class CreatePRRequest(BaseModel):
+    title: str = Field(..., min_length=2, max_length=200)
+    body: str = Field(default="", max_length=10_000)
+    base: str | None = None
+
+
+class SwitchWorkspaceRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=1000)
+
+
 class UpdateSettingsRequest(BaseModel):
     llm_provider: Literal["openai_compatible", "mock"] | None = None
     api_key: str | None = None
@@ -148,6 +158,7 @@ class ProbeModelsRequest(BaseModel):
 class UpdateAgentSessionRequest(BaseModel):
     mode: SessionMode | None = None
     approval_mode: ApprovalMode | None = None
+    title: str | None = Field(default=None, max_length=120)
 
 
 def _mask_key(key: str) -> str:
@@ -197,6 +208,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         await store.init()
+        await store.record_workspace(runtime.workspace_root)
         if cfg.mcp_config_path:
             await mcp_manager.load_from_file(cfg.mcp_config_path, tools)
             await mcp_manager.load_from_file(cfg.mcp_config_path, runtime.tools)
@@ -323,6 +335,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=502, detail=f"Model discovery failed: {type(exc).__name__}: {exc}"
             ) from exc
+
+    @api.get("/api/workspaces")
+    async def list_workspaces() -> dict[str, Any]:
+        await store.record_workspace(runtime.workspace_root)
+        return {
+            "active_workspace": str(runtime.workspace_root),
+            "active_name": runtime.workspace_root.name,
+            "workspaces": await store.list_workspaces(limit=20),
+        }
+
+    @api.post("/api/workspaces/switch")
+    async def switch_workspace(req: SwitchWorkspaceRequest) -> dict[str, Any]:
+        try:
+            new_root = await runtime.switch_workspace(Path(req.path))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "workspace_root": str(new_root),
+            "workspace_name": new_root.name,
+            "is_git": (new_root / ".git").exists(),
+        }
+
+    @api.get("/api/workspaces/browse")
+    async def browse_directories(path: str | None = None) -> dict[str, Any]:
+        base = Path(path).expanduser().resolve() if path else runtime.workspace_root.parent
+        if not base.exists() or not base.is_dir():
+            raise HTTPException(status_code=404, detail=f"Directory not found: {base}")
+        dirs: list[dict[str, Any]] = []
+        try:
+            for item in sorted(base.iterdir(), key=lambda p: p.name.lower()):
+                if item.name.startswith(".") or not item.is_dir():
+                    continue
+                dirs.append(
+                    {
+                        "name": item.name,
+                        "path": str(item.resolve()),
+                        "is_git": (item / ".git").exists(),
+                    }
+                )
+                if len(dirs) >= 80:
+                    break
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return {
+            "current": str(base),
+            "parent": str(base.parent) if base.parent != base else None,
+            "directories": dirs,
+        }
 
     @api.get("/api/workspace/files")
     async def list_workspace_files(path: str = ".", max_entries: int = 300) -> dict[str, Any]:
@@ -619,8 +680,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ) from exc
 
     @api.get("/api/sessions")
-    async def list_agent_sessions(limit: int = 20) -> dict[str, Any]:
-        return {"sessions": await store.list_agent_sessions(limit=limit)}
+    async def list_agent_sessions(
+        limit: int = 30, workspace_root: str | None = None
+    ) -> dict[str, Any]:
+        return {
+            "sessions": await store.list_agent_sessions(
+                limit=limit, workspace_root=workspace_root
+            )
+        }
 
     @api.get("/api/sessions/{session_id}")
     async def get_agent_session(session_id: str) -> dict[str, Any]:
@@ -635,11 +702,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         try:
             updated = await runtime.update_session_settings(
-                session_id, mode=req.mode, approval_mode=req.approval_mode
+                session_id,
+                mode=req.mode,
+                approval_mode=req.approval_mode,
+                title=req.title,
             )
             return updated.model_dump()
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.delete("/api/sessions/{session_id}")
+    async def delete_agent_session(session_id: str) -> dict[str, Any]:
+        deleted = await runtime.delete_session(session_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Agent session not found")
+        return {"ok": True, "deleted": session_id}
 
     @api.get("/api/sessions/{session_id}/events")
     async def get_agent_events(session_id: str, after: int = 0) -> dict[str, Any]:
@@ -765,6 +842,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {"session_id": session_id, **res}
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/sessions/{session_id}/commit-message")
+    async def generate_session_commit_message(session_id: str) -> dict[str, Any]:
+        try:
+            msg = await runtime.generate_commit_message(session_id)
+            return {"session_id": session_id, "message": msg}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/sessions/{session_id}/pr")
+    async def create_session_pr(
+        session_id: str, req: CreatePRRequest
+    ) -> dict[str, Any]:
+        try:
+            res = await runtime.create_pull_request(
+                session_id, title=req.title, body=req.body, base=req.base
+            )
+            return {"session_id": session_id, **res}
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

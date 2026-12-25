@@ -5,6 +5,7 @@ import type {
   AgentSessionSummary,
   ApprovalDecision,
   ApprovalMode,
+  BrowseResponse,
   DiffFileEntry,
   ExtensionsResponse,
   HealthInfo,
@@ -20,6 +21,7 @@ import type {
   TracesResponse,
   WorkspaceFileContent,
   WorkspaceFilesResponse,
+  WorkspacesResponse,
 } from "./types";
 
 export function getApiBaseUrl(): string {
@@ -91,6 +93,24 @@ export async function getMountedTools(): Promise<{
   tools: ToolMetadata[];
 }> {
   return apiFetch("/api/tools");
+}
+
+export async function listWorkspaces(): Promise<WorkspacesResponse> {
+  return apiFetch<WorkspacesResponse>("/api/workspaces");
+}
+
+export async function switchWorkspace(
+  path: string
+): Promise<{ ok: boolean; workspace_root: string; workspace_name: string; is_git: boolean }> {
+  return apiFetch("/api/workspaces/switch", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
+export async function browseDirectories(path?: string): Promise<BrowseResponse> {
+  const qs = path ? `?path=${encodeURIComponent(path)}` : "";
+  return apiFetch<BrowseResponse>(`/api/workspaces/browse${qs}`);
 }
 
 export async function listWorkspaceFiles(
@@ -233,9 +253,16 @@ export async function applyResearchToWorkspace(
   });
 }
 
-export async function listAgentSessions(limit = 30): Promise<AgentSessionSummary[]> {
+export async function listAgentSessions(
+  limit = 30,
+  workspaceRoot?: string
+): Promise<AgentSessionSummary[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (workspaceRoot) {
+    params.set("workspace_root", workspaceRoot);
+  }
   const data = await apiFetch<{ sessions: AgentSessionSummary[] }>(
-    `/api/sessions?limit=${limit}`
+    `/api/sessions?${params.toString()}`
   );
   return data.sessions;
 }
@@ -246,12 +273,18 @@ export async function getAgentSession(sessionId: string): Promise<AgentSession> 
 
 export async function patchAgentSession(
   sessionId: string,
-  updates: { mode?: SessionMode; approval_mode?: ApprovalMode }
+  updates: { mode?: SessionMode; approval_mode?: ApprovalMode; title?: string }
 ): Promise<AgentSession> {
   return apiFetch<AgentSession>(`/api/sessions/${sessionId}`, {
     method: "PATCH",
     body: JSON.stringify(updates),
   });
+}
+
+export async function deleteAgentSession(
+  sessionId: string
+): Promise<{ ok: boolean; deleted: string }> {
+  return apiFetch(`/api/sessions/${sessionId}`, { method: "DELETE" });
 }
 
 export async function sendAgentMessage(
@@ -323,6 +356,22 @@ export async function commitAgentWorkspace(
   return apiFetch(`/api/sessions/${sessionId}/commit`, {
     method: "POST",
     body: JSON.stringify({ message, paths: paths ?? null }),
+  });
+}
+
+export async function generateCommitMessage(
+  sessionId: string
+): Promise<{ session_id: string; message: string }> {
+  return apiFetch(`/api/sessions/${sessionId}/commit-message`, { method: "POST" });
+}
+
+export async function createPullRequest(
+  sessionId: string,
+  payload: { title: string; body?: string; base?: string }
+): Promise<{ session_id: string; branch: string; title: string; url: string }> {
+  return apiFetch(`/api/sessions/${sessionId}/pr`, {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 

@@ -1,7 +1,20 @@
 "use client";
 
 import { useState } from "react";
-import { FileText, Folder, GitBranch, Plus, RefreshCw, Search } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  FileText,
+  Folder,
+  FolderGit2,
+  GitBranch,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
 import type { AgentSessionStatus, AgentSessionSummary, WorkspaceEntry } from "@/lib/types";
 
 interface WorkspaceSidebarProps {
@@ -10,9 +23,12 @@ interface WorkspaceSidebarProps {
   workspaceName: string;
   files: WorkspaceEntry[];
   selectedFilePath: string | null;
+  onOpenWorkspacePicker: () => void;
   onNewSession: () => void;
   onNewWorktreeSession: () => void;
   onSelectSession: (sessionId: string) => void;
+  onRenameSession: (sessionId: string, newTitle: string) => Promise<void>;
+  onDeleteSession: (sessionId: string) => Promise<void>;
   onSelectFile: (path: string) => void;
   onRefreshFiles: () => void;
 }
@@ -31,27 +47,67 @@ export function WorkspaceSidebar({
   workspaceName,
   files,
   selectedFilePath,
+  onOpenWorkspacePicker,
   onNewSession,
   onNewWorktreeSession,
   onSelectSession,
+  onRenameSession,
+  onDeleteSession,
   onSelectFile,
   onRefreshFiles,
 }: WorkspaceSidebarProps) {
   const [tab, setTab] = useState<"sessions" | "files">("sessions");
+  const [threadFilter, setThreadFilter] = useState("");
   const [fileFilter, setFileFilter] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+
+  const filteredSessions = threadFilter.trim()
+    ? sessions.filter(
+        (s) =>
+          (s.title || "").toLowerCase().includes(threadFilter.toLowerCase()) ||
+          s.session_id.toLowerCase().includes(threadFilter.toLowerCase())
+      )
+    : sessions;
 
   const filteredFiles = fileFilter.trim()
     ? files.filter((f) => f.path.toLowerCase().includes(fileFilter.toLowerCase()))
     : files;
 
+  const commitRename = async (sid: string) => {
+    const clean = editingTitle.trim();
+    setEditingId(null);
+    if (clean) {
+      await onRenameSession(sid, clean);
+    }
+  };
+
   return (
     <aside className="hidden lg:flex w-60 shrink-0 flex-col border-r border-[#1f1e1c] bg-[#0d0d0c]">
+      {/* Multi-Workspace Switcher Header */}
+      <div className="border-b border-[#1f1e1c] px-2.5 py-2">
+        <button
+          type="button"
+          onClick={onOpenWorkspacePicker}
+          className="flex w-full items-center justify-between gap-2 rounded-[5px] border border-[#242320] bg-[#121211] px-2.5 py-1.5 text-left transition hover:border-[#c4a97d]/50"
+          title="Switch or open another local repository"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-[#c4a97d]" />
+            <span className="truncate font-mono-code text-[11px] font-medium text-[#f5f3ee]">
+              {workspaceName || "Workspace"}
+            </span>
+          </span>
+          <ChevronDown className="h-3 w-3 shrink-0 text-[#7a7670]" />
+        </button>
+      </div>
+
       {/* Minimal underline tab bar */}
       <div className="flex items-center border-b border-[#1f1e1c] px-3">
         <button
           type="button"
           onClick={() => setTab("sessions")}
-          className={`relative py-2.5 pr-4 text-[11px] font-medium uppercase tracking-[0.12em] transition ${
+          className={`relative py-2 pr-4 text-[11px] font-medium uppercase tracking-[0.12em] transition ${
             tab === "sessions" ? "text-[#f5f3ee]" : "text-[#7a7670] hover:text-[#ccc8bf]"
           }`}
         >
@@ -66,7 +122,7 @@ export function WorkspaceSidebar({
         <button
           type="button"
           onClick={() => setTab("files")}
-          className={`relative py-2.5 px-2 text-[11px] font-medium uppercase tracking-[0.12em] transition ${
+          className={`relative py-2 px-2 text-[11px] font-medium uppercase tracking-[0.12em] transition ${
             tab === "files" ? "text-[#f5f3ee]" : "text-[#7a7670] hover:text-[#ccc8bf]"
           }`}
         >
@@ -100,18 +156,31 @@ export function WorkspaceSidebar({
             </button>
           </div>
 
-          <div className="mt-3.5 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
-            {sessions.length === 0 ? (
-              <div className="py-10 text-center text-xs text-[#59554f]">No threads yet</div>
+          {/* Thread Search Box */}
+          <div className="relative mt-2.5">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3 w-3 text-[#59554f]" />
+            <input
+              type="text"
+              value={threadFilter}
+              onChange={(e) => setThreadFilter(e.target.value)}
+              placeholder="Search threads..."
+              className="w-full rounded-[5px] border border-[#22211f] bg-[#121211] py-1.5 pl-7 pr-2.5 text-xs text-[#e6e2da] outline-none placeholder:text-[#59554f] focus:border-[#44403a]"
+            />
+          </div>
+
+          <div className="mt-2.5 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
+            {filteredSessions.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[#59554f]">
+                {sessions.length === 0 ? "No threads in this workspace" : "No matching threads"}
+              </div>
             ) : (
-              sessions.map((s) => {
+              filteredSessions.map((s) => {
                 const isActive = s.session_id === activeSessionId;
+                const isEditing = editingId === s.session_id;
                 return (
-                  <button
+                  <div
                     key={s.session_id}
-                    type="button"
-                    onClick={() => onSelectSession(s.session_id)}
-                    className={`group relative w-full rounded-[5px] px-2.5 py-2 text-left transition ${
+                    className={`group relative rounded-[5px] px-2.5 py-2 transition ${
                       isActive
                         ? "bg-[#171614] text-[#f5f3ee]"
                         : "text-[#9f9a91] hover:bg-[#131211] hover:text-[#e6e2da]"
@@ -120,29 +189,97 @@ export function WorkspaceSidebar({
                     {isActive && (
                       <span className="absolute bottom-1.5 left-0 top-1.5 w-[2px] bg-[#c4a97d]" />
                     )}
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                          STATUS_INDICATOR[s.status] || STATUS_INDICATOR.idle
-                        }`}
-                      />
-                      <span className="truncate text-xs font-medium">
-                        {s.title || s.session_id}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between gap-1 pl-3.5 font-mono-code text-[10px] text-[#59554f]">
-                      <span className="truncate">
-                        {s.worktree_branch ? (
-                          <span className="text-[#c4a97d]">WT · {s.mode}</span>
-                        ) : s.source_research_id ? (
-                          <span className="text-[#8dc7a3]">RES · {s.mode}</span>
-                        ) : (
-                          s.mode
-                        )}
-                      </span>
-                      <span className="shrink-0">{s.approval_mode}</span>
-                    </div>
-                  </button>
+
+                    {isEditing ? (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          autoFocus
+                          value={editingTitle}
+                          onChange={(e) => setEditingTitle(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void commitRename(s.session_id);
+                            if (e.key === "Escape") setEditingId(null);
+                          }}
+                          className="flex-1 min-w-0 rounded-[3px] border border-[#c4a97d]/60 bg-[#0a0a0a] px-1.5 py-0.5 text-xs text-[#f5f3ee] outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void commitRename(s.session_id)}
+                          className="p-0.5 text-[#6fae8a] hover:text-[#f5f3ee]"
+                          title="Save name"
+                        >
+                          <Check className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          className="p-0.5 text-[#7a7670] hover:text-[#f5f3ee]"
+                          title="Cancel"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-start justify-between gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onSelectSession(s.session_id)}
+                          className="flex-1 min-w-0 text-left"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                                STATUS_INDICATOR[s.status] || STATUS_INDICATOR.idle
+                              }`}
+                            />
+                            <span className="truncate text-xs font-medium">
+                              {s.title || s.session_id}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between gap-1 pl-3.5 font-mono-code text-[10px] text-[#59554f]">
+                            <span className="truncate">
+                              {s.worktree_branch ? (
+                                <span className="text-[#c4a97d]">WT · {s.mode}</span>
+                              ) : s.source_research_id ? (
+                                <span className="text-[#8dc7a3]">RES · {s.mode}</span>
+                              ) : (
+                                s.mode
+                              )}
+                            </span>
+                            <span className="shrink-0">{s.approval_mode}</span>
+                          </div>
+                        </button>
+
+                        {/* Hover Rename / Delete Actions */}
+                        <div className="hidden group-hover:flex items-center gap-0.5 shrink-0 pl-1">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingId(s.session_id);
+                              setEditingTitle(s.title || s.session_id);
+                            }}
+                            className="rounded p-1 text-[#7a7670] hover:bg-[#23211e] hover:text-[#f5f3ee]"
+                            title="Rename thread"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onDeleteSession(s.session_id);
+                            }}
+                            className="rounded p-1 text-[#7a7670] hover:bg-[#241315] hover:text-[#d45b66]"
+                            title="Delete thread"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 );
               })
             )}

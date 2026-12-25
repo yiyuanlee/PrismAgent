@@ -5,9 +5,11 @@ import {
   ChevronDown,
   ChevronRight,
   GitCommitHorizontal,
+  GitPullRequest,
   Loader2,
   RefreshCw,
   RotateCcw,
+  Wand2,
 } from "lucide-react";
 import type { DiffFileEntry } from "@/lib/types";
 
@@ -18,11 +20,15 @@ interface DiffViewerProps {
   loading?: boolean;
   undoing?: boolean;
   committing?: boolean;
+  generatingCommitMsg?: boolean;
+  creatingPR?: boolean;
   onRefresh?: () => void;
   onUndo?: () => void;
   onUndoFile?: (path: string) => void;
   onOpenFile?: (path: string) => void;
   onCommit?: (message: string) => Promise<void>;
+  onGenerateCommitMessage?: () => Promise<string | null>;
+  onCreatePR?: (title: string, body: string) => Promise<void>;
 }
 
 export function DiffViewer({
@@ -32,13 +38,19 @@ export function DiffViewer({
   loading,
   undoing,
   committing,
+  generatingCommitMsg,
+  creatingPR,
   onRefresh,
   onUndo,
   onUndoFile,
   onOpenFile,
   onCommit,
+  onGenerateCommitMessage,
+  onCreatePR,
 }: DiffViewerProps) {
   const [commitMsg, setCommitMsg] = useState("");
+  const [showPrForm, setShowPrForm] = useState(false);
+  const [prTitle, setPrTitle] = useState("");
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [revertingFile, setRevertingFile] = useState<string | null>(null);
 
@@ -67,6 +79,24 @@ export function DiffViewer({
     await onCommit(msg);
   };
 
+  const handleGenerate = async () => {
+    if (!onGenerateCommitMessage || generatingCommitMsg) return;
+    const generated = await onGenerateCommitMessage();
+    if (generated) {
+      setCommitMsg(generated);
+      if (!prTitle) setPrTitle(generated);
+    }
+  };
+
+  const handlePrSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onCreatePR || !prTitle.trim() || creatingPR) return;
+    const t = prTitle.trim();
+    setPrTitle("");
+    setShowPrForm(false);
+    await onCreatePR(t, "Automated pull request created from PrismAgent.");
+  };
+
   return (
     <div className="flex h-full flex-col">
       {/* Top Toolbar */}
@@ -85,6 +115,17 @@ export function DiffViewer({
           )}
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          {onCreatePR && (
+            <button
+              type="button"
+              onClick={() => setShowPrForm((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-[4px] border border-[#2c2a26] bg-[#141312] px-2 py-1 text-[11px] text-[#c4a97d] transition hover:border-[#c4a97d]/60"
+              title="Open GitHub Pull Request for current branch (via gh CLI)"
+            >
+              <GitPullRequest className="h-3 w-3" />
+              PR
+            </button>
+          )}
           {onRefresh && (
             <button
               type="button"
@@ -109,6 +150,29 @@ export function DiffViewer({
           )}
         </div>
       </div>
+
+      {/* Inline Create PR Form */}
+      {showPrForm && onCreatePR && (
+        <form
+          onSubmit={handlePrSubmit}
+          className="flex items-center gap-1.5 border-b border-[#242320] bg-[#12110e] px-3 py-2"
+        >
+          <input
+            type="text"
+            value={prTitle}
+            onChange={(e) => setPrTitle(e.target.value)}
+            placeholder="PR title (pushes current worktree/feature branch via gh)..."
+            className="flex-1 rounded-[4px] border border-[#2c2a26] bg-[#0a0a0a] px-2.5 py-1 text-[11px] text-[#f5f3ee] outline-none placeholder:text-[#59554f] focus:border-[#c4a97d]/60"
+          />
+          <button
+            type="submit"
+            disabled={creatingPR || !prTitle.trim()}
+            className="inline-flex items-center gap-1 rounded-[4px] bg-[#c4a97d] px-2.5 py-1 text-[11px] font-medium text-[#0a0a0a] transition hover:bg-[#d6be96] disabled:opacity-40"
+          >
+            {creatingPR ? <Loader2 className="h-3 w-3 animate-spin" /> : "Create PR"}
+          </button>
+        </form>
+      )}
 
       {/* Per-File Diff Cards or Raw Fallback */}
       <div className="flex-1 overflow-auto p-2.5 space-y-2.5 font-mono-code text-[11px] leading-5">
@@ -198,24 +262,40 @@ export function DiffViewer({
         )}
       </div>
 
-      {/* One-Click Git Commit Footer */}
+      {/* One-Click AI Commit Footer */}
       {onCommit && hasChanges && (
         <form
           onSubmit={handleCommitSubmit}
-          className="border-t border-[#1f1e1c] bg-[#0b0b0a] p-2.5 space-y-2"
+          className="border-t border-[#1f1e1c] bg-[#0b0b0a] p-2.5"
         >
           <div className="flex items-center gap-1.5">
+            {onGenerateCommitMessage && (
+              <button
+                type="button"
+                disabled={generatingCommitMsg}
+                onClick={() => void handleGenerate()}
+                className="inline-flex items-center gap-1 rounded-[4px] border border-[#2c2a26] bg-[#141312] px-2 py-1.5 text-[11px] text-[#c4a97d] transition hover:border-[#c4a97d]/60 disabled:opacity-40 shrink-0"
+                title="AI generate Conventional Commit message from current diff"
+              >
+                {generatingCommitMsg ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3 w-3" />
+                )}
+                AI
+              </button>
+            )}
             <input
               type="text"
               value={commitMsg}
               onChange={(e) => setCommitMsg(e.target.value)}
-              placeholder="Commit message (e.g. feat: fix auth timeout)..."
-              className="flex-1 rounded-[4px] border border-[#262421] bg-[#131211] px-2.5 py-1.5 text-[11px] text-[#f5f3ee] outline-none placeholder:text-[#59554f] focus:border-[#c4a97d]/60"
+              placeholder="Commit message (or click AI)..."
+              className="flex-1 min-w-0 rounded-[4px] border border-[#262421] bg-[#131211] px-2.5 py-1.5 text-[11px] text-[#f5f3ee] outline-none placeholder:text-[#59554f] focus:border-[#c4a97d]/60"
             />
             <button
               type="submit"
               disabled={committing || !commitMsg.trim()}
-              className="inline-flex items-center gap-1 rounded-[4px] bg-[#f5f3ee] px-2.5 py-1.5 text-[11px] font-medium text-[#0a0a0a] transition hover:bg-[#e5e1d8] disabled:bg-[#242320] disabled:text-[#59554f]"
+              className="inline-flex items-center gap-1 rounded-[4px] bg-[#f5f3ee] px-2.5 py-1.5 text-[11px] font-medium text-[#0a0a0a] transition hover:bg-[#e5e1d8] disabled:bg-[#242320] disabled:text-[#59554f] shrink-0"
             >
               {committing ? (
                 <Loader2 className="h-3 w-3 animate-spin" />

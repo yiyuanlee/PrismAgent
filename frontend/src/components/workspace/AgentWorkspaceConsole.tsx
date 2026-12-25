@@ -30,7 +30,10 @@ import {
   commitAgentWorkspace,
   compactAgentSession,
   createAgentSession,
+  createPullRequest,
+  deleteAgentSession,
   deleteSessionWorktree,
+  generateCommitMessage,
   getAgentDiff,
   getAgentEvents,
   getAgentSession,
@@ -73,6 +76,7 @@ import { ApprovalBanner } from "./ApprovalBanner";
 import { ExtensionsModal } from "./ExtensionsModal";
 import { InspectorPane, type InspectorTab, type LineRange } from "./InspectorPane";
 import { SettingsModal } from "./SettingsModal";
+import { WorkspaceModal } from "./WorkspaceModal";
 import { WorkspaceSidebar } from "./WorkspaceSidebar";
 
 interface ToolTimelineCard {
@@ -174,6 +178,8 @@ export function AgentWorkspaceConsole({
   const [tools, setTools] = useState<ToolMetadata[]>([]);
   const [mcpServers, setMcpServers] = useState<string[]>([]);
   const [workspaceName, setWorkspaceName] = useState("Workspace");
+  const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
+  const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
   const [files, setFiles] = useState<WorkspaceEntry[]>([]);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [filePreview, setFilePreview] = useState<WorkspaceFileContent | null>(null);
@@ -193,6 +199,8 @@ export function AgentWorkspaceConsole({
   const [diffFiles, setDiffFiles] = useState<DiffFileEntry[]>([]);
   const [diffLoading, setDiffLoading] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [generatingCommitMsg, setGeneratingCommitMsg] = useState(false);
+  const [creatingPR, setCreatingPR] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [extensionsOpen, setExtensionsOpen] = useState(false);
   const [learning, setLearning] = useState(false);
@@ -237,20 +245,25 @@ export function AgentWorkspaceConsole({
     try {
       const res = await listWorkspaceFiles(".", 300);
       setWorkspaceName(res.workspace_name);
+      setWorkspaceRoot(res.workspace_root);
       setFiles(res.entries);
     } catch {
       // ignore if backend unavailable
     }
   }, []);
 
-  const refreshSessions = useCallback(async () => {
-    try {
-      const list = await listAgentSessions(30);
-      setSessions(list);
-    } catch {
-      // ignore
-    }
-  }, []);
+  const refreshSessions = useCallback(
+    async (rootOverride?: string | null) => {
+      try {
+        const targetRoot = rootOverride !== undefined ? rootOverride : workspaceRoot;
+        const list = await listAgentSessions(30, targetRoot || undefined);
+        setSessions(list);
+      } catch {
+        // ignore
+      }
+    },
+    [workspaceRoot]
+  );
 
   const refreshDiff = useCallback(async (sessionId: string) => {
     setDiffLoading(true);
@@ -587,12 +600,13 @@ export function AgentWorkspaceConsole({
       try {
         const [h, t] = await Promise.all([getHealth(), getMountedTools()]);
         setHealth(h);
+        setWorkspaceRoot(h.workspace);
         setTools(t.tools);
         setMcpServers(t.mcp_servers);
+        await Promise.all([refreshFiles(), refreshSessions(h.workspace)]);
       } catch {
         setErrorBanner("Backend offline — start FastAPI via `prism serve --port 8000`.");
       }
-      await Promise.all([refreshFiles(), refreshSessions()]);
     };
     void boot();
     return () => closeStream();
@@ -815,6 +829,97 @@ export function AgentWorkspaceConsole({
     } finally {
       setRemovingWorktree(false);
     }
+  };
+
+  const handleWorkspaceSwitched = async (newRoot: string, newName: string) => {
+    closeStream();
+    setWorkspaceRoot(newRoot);
+    setWorkspaceName(newName);
+    setActiveSession(null);
+    setTimeline([]);
+    setPlanSteps([]);
+    setDiffText("");
+    setDiffFiles([]);
+    setFilePreview(null);
+    setSelectedFilePath(null);
+    setHighlightLines(null);
+    setTerminalLogs([]);
+    setHealth((prev) => (prev ? { ...prev, workspace: newRoot } : prev));
+    await Promise.all([refreshFiles(), refreshSessions(newRoot), refreshTools()]);
+  };
+
+  const handleRenameSession = async (sessionId: string, newTitle: string) => {
+    try {
+      const updated = await patchAgentSession(sessionId, { title: newTitle });
+      if (activeSession?.session_id === sessionId) {
+        setActiveSession(updated);
+      }
+      await refreshSessions();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to rename thread");
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      await deleteAgentSession(sessionId);
+      if (activeSession?.session_id === sessionId) {
+        closeStream();
+        setActiveSession(null);
+        setTimeline([]);
+        setPlanSteps([]);
+        setDiffText("");
+        setDiffFiles([]);
+      }
+      await refreshSessions();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to delete thread");
+    }
+  };
+
+  const handleGenerateCommitMessage = async (): Promise<string | null> => {
+    if (!activeSession) return null;
+    setGeneratingCommitMsg(true);
+    setErrorBanner(null);
+    try {
+      const res = await generateCommitMessage(activeSession.session_id);
+      return res.message;
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to generate commit message");
+      return null;
+    } finally {
+      setGeneratingCommitMsg(false);
+    }
+  };
+
+  const handleCreatePR = async (title: string, body: string) => {
+    if (!activeSession) return;
+    setCreatingPR(true);
+    setErrorBanner(null);
+    try {
+      const res = await createPullRequest(activeSession.session_id, { title, body });
+      setTimeline((prev) => [
+        ...prev,
+        {
+          kind: "system",
+          id: `pr-${Date.now()}`,
+          content: `Pull Request opened (${res.branch}): ${res.url || res.title}`,
+        },
+      ]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to create pull request");
+    } finally {
+      setCreatingPR(false);
+    }
+  };
+
+  const handleCiteCodeLines = (path: string, range: LineRange) => {
+    const ref =
+      range.end > range.start
+        ? `@${path}:${range.start}-${range.end} `
+        : `@${path}:${range.start} `;
+    setPrompt((prev) => (prev && !prev.endsWith(" ") ? `${prev} ${ref}` : `${prev}${ref}`));
+    requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   const handleLearn = async () => {
@@ -1085,7 +1190,14 @@ export function AgentWorkspaceConsole({
           {health && (
             <div className="hidden md:flex items-center gap-2.5 font-mono-code text-[11px] text-[#7a7670] truncate">
               <span className="text-[#32302c]">/</span>
-              <span className="text-[#ccc8bf]">{workspaceName}</span>
+              <button
+                type="button"
+                onClick={() => setWorkspacePickerOpen(true)}
+                className="text-[#ccc8bf] transition hover:text-[#c4a97d]"
+                title="Switch workspace repository"
+              >
+                {workspaceName}
+              </button>
               <span className="rounded-[3px] border border-[#262421] bg-[#121211] px-1.5 py-0.5 text-[10px] uppercase tracking-wider text-[#858078]">
                 {health.sandbox}
               </span>
@@ -1135,9 +1247,12 @@ export function AgentWorkspaceConsole({
           workspaceName={workspaceName}
           files={files}
           selectedFilePath={selectedFilePath}
+          onOpenWorkspacePicker={() => setWorkspacePickerOpen(true)}
           onNewSession={() => void handleNewSession(false)}
           onNewWorktreeSession={() => void handleNewSession(true)}
           onSelectSession={(sid) => void hydrateSession(sid)}
+          onRenameSession={handleRenameSession}
+          onDeleteSession={handleDeleteSession}
           onSelectFile={(path) => void handleSelectFile(path, null)}
           onRefreshFiles={() => void refreshFiles()}
         />
@@ -1634,16 +1749,21 @@ export function AgentWorkspaceConsole({
           diffLoading={diffLoading}
           undoing={undoing}
           committing={committing}
+          generatingCommitMsg={generatingCommitMsg}
+          creatingPR={creatingPR}
           onRefreshDiff={() => activeSession && void refreshDiff(activeSession.session_id)}
           onUndo={() => void handleUndo()}
           onUndoFile={(path) => void handleUndoFile(path)}
           onOpenFile={(path) => void handleSelectFile(path, null)}
           onCommit={(msg) => handleCommit(msg)}
+          onGenerateCommitMessage={handleGenerateCommitMessage}
+          onCreatePR={handleCreatePR}
           terminalLogs={terminalLogs}
           onClearTerminal={() => setTerminalLogs([])}
           filePreview={filePreview}
           filePreviewLoading={filePreviewLoading}
           highlightLines={highlightLines}
+          onCiteLines={handleCiteCodeLines}
           traces={traces}
         />
       </div>
@@ -1658,6 +1778,12 @@ export function AgentWorkspaceConsole({
         open={extensionsOpen}
         onClose={() => setExtensionsOpen(false)}
         onToolsChanged={() => void refreshTools()}
+      />
+
+      <WorkspaceModal
+        open={workspacePickerOpen}
+        onClose={() => setWorkspacePickerOpen(false)}
+        onSwitched={(root, name) => void handleWorkspaceSwitched(root, name)}
       />
     </div>
   );

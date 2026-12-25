@@ -111,6 +111,15 @@ class StateStore:
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id)"
             )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workspaces (
+                    path TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    last_used_at TEXT NOT NULL
+                )
+                """
+            )
             await db.commit()
 
     # =====================================================================
@@ -279,19 +288,34 @@ class StateStore:
                 return None
             return AgentSession.model_validate_json(row[0])
 
-    async def list_agent_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
-        async with (
-            aiosqlite.connect(self.db_path) as db,
-            db.execute(
-                """
-                SELECT session_id, title, workspace_root, mode, approval_mode,
-                       status, payload_json, created_at, updated_at
-                FROM agent_sessions ORDER BY updated_at DESC LIMIT ?
-                """,
-                (limit,),
-            ) as cursor,
-        ):
+    async def list_agent_sessions(
+        self, limit: int = 20, workspace_root: str | None = None
+    ) -> list[dict[str, Any]]:
+        async with aiosqlite.connect(self.db_path) as db:
+            if workspace_root:
+                norm = str(Path(workspace_root).resolve())
+                wt_prefix = f"{norm}/.prism/worktrees/%"
+                cursor = await db.execute(
+                    """
+                    SELECT session_id, title, workspace_root, mode, approval_mode,
+                           status, payload_json, created_at, updated_at
+                    FROM agent_sessions
+                    WHERE workspace_root = ? OR workspace_root LIKE ?
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (norm, wt_prefix, limit),
+                )
+            else:
+                cursor = await db.execute(
+                    """
+                    SELECT session_id, title, workspace_root, mode, approval_mode,
+                           status, payload_json, created_at, updated_at
+                    FROM agent_sessions ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (limit,),
+                )
             rows = await cursor.fetchall()
+            await cursor.close()
             out: list[dict[str, Any]] = []
             for r in rows:
                 wt_branch = None
@@ -317,6 +341,54 @@ class StateStore:
                     }
                 )
             return out
+
+    async def delete_agent_session(self, session_id: str) -> bool:
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "DELETE FROM agent_sessions WHERE session_id = ?", (session_id,)
+            )
+            deleted = cur.rowcount > 0
+            await db.execute("DELETE FROM session_events WHERE session_id = ?", (session_id,))
+            await db.execute("DELETE FROM checkpoints WHERE session_id = ?", (session_id,))
+            await db.execute("DELETE FROM traces WHERE session_id = ?", (session_id,))
+            await db.commit()
+            return deleted
+
+    async def record_workspace(self, path: Path) -> None:
+        resolved = path.resolve()
+        now = utc_now_iso()
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO workspaces (path, name, last_used_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    name = excluded.name,
+                    last_used_at = excluded.last_used_at
+                """,
+                (str(resolved), resolved.name or str(resolved), now),
+            )
+            await db.commit()
+
+    async def list_workspaces(self, limit: int = 20) -> list[dict[str, Any]]:
+        async with (
+            aiosqlite.connect(self.db_path) as db,
+            db.execute(
+                "SELECT path, name, last_used_at FROM workspaces ORDER BY last_used_at DESC LIMIT ?",
+                (limit,),
+            ) as cursor,
+        ):
+            rows = await cursor.fetchall()
+            return [
+                {
+                    "path": r[0],
+                    "name": r[1],
+                    "last_used_at": r[2],
+                    "exists": Path(r[0]).is_dir(),
+                    "is_git": (Path(r[0]) / ".git").exists(),
+                }
+                for r in rows
+            ]
 
     async def append_event(
         self, session_id: str, event_type: str, data: dict[str, Any]

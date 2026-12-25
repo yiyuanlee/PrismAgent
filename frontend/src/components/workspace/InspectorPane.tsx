@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { Check, Circle, Loader2, Trash2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AtSign, Check, Circle, Loader2, Trash2, X } from "lucide-react";
 import type {
   DiffFileEntry,
   PlanStep,
@@ -13,6 +13,7 @@ import type {
 } from "@/lib/types";
 import { TracePanel } from "../TracePanel";
 import { DiffViewer } from "./DiffViewer";
+import { highlightCodeLine } from "./syntaxHighlight";
 
 export type InspectorTab = "plan" | "diff" | "terminal" | "preview" | "traces";
 
@@ -34,16 +35,21 @@ interface InspectorPaneProps {
   diffLoading: boolean;
   undoing: boolean;
   committing?: boolean;
+  generatingCommitMsg?: boolean;
+  creatingPR?: boolean;
   onRefreshDiff: () => void;
   onUndo: () => void;
   onUndoFile?: (path: string) => void;
   onOpenFile?: (path: string) => void;
   onCommit?: (message: string) => Promise<void>;
+  onGenerateCommitMessage?: () => Promise<string | null>;
+  onCreatePR?: (title: string, body: string) => Promise<void>;
   terminalLogs: TerminalChunk[];
   onClearTerminal: () => void;
   filePreview: WorkspaceFileContent | null;
   filePreviewLoading: boolean;
   highlightLines?: LineRange | null;
+  onCiteLines?: (path: string, range: LineRange) => void;
   traces: TracesResponse | null;
 }
 
@@ -60,19 +66,32 @@ export function InspectorPane({
   diffLoading,
   undoing,
   committing,
+  generatingCommitMsg,
+  creatingPR,
   onRefreshDiff,
   onUndo,
   onUndoFile,
   onOpenFile,
   onCommit,
+  onGenerateCommitMessage,
+  onCreatePR,
   terminalLogs,
   onClearTerminal,
   filePreview,
   filePreviewLoading,
   highlightLines,
+  onCiteLines,
   traces,
 }: InspectorPaneProps) {
   const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const [selectedRange, setSelectedRange] = useState<LineRange | null>(null);
+  const anchorLineRef = useRef<number | null>(null);
+
+  // Sync external highlight jump into selection
+  useEffect(() => {
+    setSelectedRange(highlightLines || null);
+    anchorLineRef.current = highlightLines?.start ?? null;
+  }, [highlightLines, filePreview?.path]);
 
   // Smooth-scroll to highlighted line whenever Code tab / file / line target changes
   useEffect(() => {
@@ -83,6 +102,16 @@ export function InspectorPane({
     }
   }, [activeTab, filePreview, highlightLines]);
 
+  const handleLineClick = (lineNo: number, shiftKey: boolean) => {
+    if (shiftKey && anchorLineRef.current !== null) {
+      const a = anchorLineRef.current;
+      setSelectedRange({ start: Math.min(a, lineNo), end: Math.max(a, lineNo) });
+    } else {
+      anchorLineRef.current = lineNo;
+      setSelectedRange({ start: lineNo, end: lineNo });
+    }
+  };
+
   const tabs: { id: InspectorTab; label: string; count?: number }[] = [
     { id: "plan", label: "Plan", count: planSteps.length || undefined },
     { id: "diff", label: "Diff" },
@@ -90,6 +119,8 @@ export function InspectorPane({
     { id: "preview", label: "Code" },
     { id: "traces", label: "Traces" },
   ];
+
+  const activeRange = selectedRange || highlightLines || null;
 
   return (
     <aside className="hidden xl:flex w-[400px] shrink-0 flex-col border-l border-[#1f1e1c] bg-[#0d0d0c]">
@@ -215,11 +246,15 @@ export function InspectorPane({
             loading={diffLoading}
             undoing={undoing}
             committing={committing}
+            generatingCommitMsg={generatingCommitMsg}
+            creatingPR={creatingPR}
             onRefresh={onRefreshDiff}
             onUndo={onUndo}
             onUndoFile={onUndoFile}
             onOpenFile={onOpenFile}
             onCommit={onCommit}
+            onGenerateCommitMessage={onGenerateCommitMessage}
+            onCreatePR={onCreatePR}
           />
         )}
 
@@ -261,16 +296,22 @@ export function InspectorPane({
 
         {activeTab === "preview" && (
           <div className="flex h-full flex-col">
-            <div className="flex items-center justify-between gap-2 border-b border-[#1f1e1c] px-3.5 py-2 text-xs">
+            <div className="flex items-center justify-between gap-2 border-b border-[#1f1e1c] px-3 py-2 text-xs">
               <span className="truncate font-mono-code text-[11px] text-[#e6e2da]">
                 {filePreview ? filePreview.path : "No file selected"}
               </span>
-              <div className="flex items-center gap-2 shrink-0">
-                {highlightLines && (
-                  <span className="rounded-[3px] border border-[#c4a97d]/40 bg-[#c4a97d]/10 px-1.5 py-0.5 font-mono-code text-[10px] text-[#c4a97d]">
-                    L{highlightLines.start}
-                    {highlightLines.end > highlightLines.start ? `-${highlightLines.end}` : ""}
-                  </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {filePreview && activeRange && onCiteLines && (
+                  <button
+                    type="button"
+                    onClick={() => onCiteLines(filePreview.path, activeRange)}
+                    className="inline-flex items-center gap-1 rounded-[3px] border border-[#c4a97d]/50 bg-[#1a1712] px-1.5 py-0.5 font-mono-code text-[10px] text-[#c4a97d] transition hover:bg-[#241f17] hover:text-[#f5f3ee]"
+                    title="Insert selected line reference into prompt composer"
+                  >
+                    <AtSign className="h-2.5 w-2.5" />
+                    Cite L{activeRange.start}
+                    {activeRange.end > activeRange.start ? `-${activeRange.end}` : ""}
+                  </button>
                 )}
                 {filePreview && (
                   <span className="font-mono-code text-[10px] text-[#59554f]">
@@ -287,17 +328,18 @@ export function InspectorPane({
                 </div>
               ) : !filePreview ? (
                 <div className="py-12 px-4 text-center text-xs text-[#59554f]">
-                  Click any file in the Files tree or any <code className="text-[#c4a97d]">file.py:line</code> reference in chat to inspect.
+                  Click any file in Files or any{" "}
+                  <code className="text-[#c4a97d]">file.py:line</code> reference in chat. Click or
+                  Shift-click line numbers to cite into prompt.
                 </div>
               ) : (
-                <pre className="text-[#ccc8bf] whitespace-pre">
+                <pre className="whitespace-pre">
                   {filePreview.content.split("\n").map((line, i) => {
                     const lineNo = i + 1;
                     const isHighlighted =
-                      highlightLines !== null &&
-                      highlightLines !== undefined &&
-                      lineNo >= highlightLines.start &&
-                      lineNo <= highlightLines.end;
+                      activeRange !== null &&
+                      lineNo >= activeRange.start &&
+                      lineNo <= activeRange.end;
                     return (
                       <div
                         key={lineNo}
@@ -306,18 +348,23 @@ export function InspectorPane({
                         }}
                         className={`flex px-2 ${
                           isHighlighted
-                            ? "border-l-2 border-[#c4a97d] bg-[#c4a97d]/12 text-[#f5f3ee]"
+                            ? "border-l-2 border-[#c4a97d] bg-[#c4a97d]/12"
                             : "border-l-2 border-transparent hover:bg-[#141312]"
                         }`}
                       >
-                        <span
-                          className={`w-9 shrink-0 select-none pr-3 text-right ${
-                            isHighlighted ? "text-[#c4a97d] font-semibold" : "text-[#47443f]"
+                        <button
+                          type="button"
+                          onClick={(e) => handleLineClick(lineNo, e.shiftKey)}
+                          title="Click to select line, Shift-click to select range"
+                          className={`w-9 shrink-0 select-none pr-3 text-right cursor-pointer ${
+                            isHighlighted
+                              ? "text-[#c4a97d] font-semibold"
+                              : "text-[#47443f] hover:text-[#9f9a91]"
                           }`}
                         >
                           {lineNo}
-                        </span>
-                        <span>{line}</span>
+                        </button>
+                        <span>{highlightCodeLine(line, filePreview.path)}</span>
                       </div>
                     );
                   })}

@@ -711,6 +711,12 @@ class MockLLMClient(BaseLLMClient):
                 model, json.dumps(learned, ensure_ascii=False), [], prompt_tokens, start
             )
 
+        # 2c) AI Commit message generator
+        if "PRISM_COMMIT_GEN" in system_prompt:
+            return self._finish(
+                model, "feat(workspace): refine module logic and tests", [], prompt_tokens, start
+            )
+
         # 3) ResearcherSubAgent ReAct loop
         if "RESEARCHER_SUBAGENT" in system_prompt:
             if len(tool_messages) == 0 and tools:

@@ -311,6 +311,32 @@ export interface LearnResponse {
   body: string;
 }
 
+export interface WorkspaceRecord {
+  path: string;
+  name: string;
+  last_used_at: string;
+  exists: boolean;
+  is_git: boolean;
+}
+
+export interface WorkspacesResponse {
+  active_workspace: string;
+  active_name: string;
+  workspaces: WorkspaceRecord[];
+}
+
+export interface BrowseDirectoryEntry {
+  name: string;
+  path: string;
+  is_git: boolean;
+}
+
+export interface BrowseResponse {
+  current: string;
+  parent: string | null;
+  directories: BrowseDirectoryEntry[];
+}
+
 export interface TerminalChunk {
   id: string;
   stream: "stdout" | "stderr" | "system";
