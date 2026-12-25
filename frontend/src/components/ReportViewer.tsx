@@ -4,14 +4,15 @@ import { useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
+  ArrowRight,
+  ArrowUp,
   Check,
   Copy,
   Download,
   ExternalLink,
+  GitBranch,
   Loader2,
-  Send,
   ShieldCheck,
-  Sparkles,
 } from "lucide-react";
 import type { Evidence, VerificationResult } from "@/lib/types";
 
@@ -23,13 +24,11 @@ interface ReportViewerProps {
   isStreaming: boolean;
   verification?: VerificationResult | null;
   followUpLoading?: boolean;
+  applyingToWorkspace?: boolean;
   onFollowUp?: (question: string) => Promise<void>;
+  onApplyToWorkspace?: (isolatedWorktree: boolean) => Promise<void>;
 }
 
-/**
- * Convert standalone inline citations like [1] or [12] into interactive anchor links [1](#cite-1),
- * without touching existing markdown links [text](url).
- */
 function linkifyCitations(markdown: string): string {
   return markdown.replace(/\[(\d+)\](?!\()/g, "[$1](#cite-$1)");
 }
@@ -42,11 +41,14 @@ export function ReportViewer({
   isStreaming,
   verification,
   followUpLoading = false,
+  applyingToWorkspace = false,
   onFollowUp,
+  onApplyToWorkspace,
 }: ReportViewerProps) {
   const [activeCiteId, setActiveCiteId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [followUpText, setFollowUpText] = useState("");
+  const [useWorktree, setUseWorktree] = useState(false);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const evidenceMap = useMemo(() => {
@@ -95,61 +97,85 @@ export function ReportViewer({
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
       {/* Main Report Column */}
-      <div className="lg:col-span-2 rounded-xl border border-slate-800 bg-slate-900/60 flex flex-col">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-3">
+      <div className="lg:col-span-2 rounded-[6px] border border-[#1f1e1c] bg-[#0d0d0c] flex flex-col">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1f1e1c] px-5 py-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {isStreaming ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-500/15 px-2.5 py-0.5 text-blue-300 font-medium">
+              <span className="inline-flex items-center gap-1.5 font-mono-code text-[11px] text-[#c4a97d]">
                 <Loader2 className="h-3 w-3 animate-spin" />
-                正在实时流式撰写报告...
+                Streaming synthesis...
               </span>
             ) : status === "verifying" ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-amber-300 font-medium">
+              <span className="inline-flex items-center gap-1.5 font-mono-code text-[11px] text-[#c4a97d]">
                 <Loader2 className="h-3 w-3 animate-spin" />
-                VerifierAgent 正在核验事实与引用...
+                Verifying citations & factual grounding...
               </span>
             ) : verification ? (
               <span
                 title={verification.summary}
-                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-medium ${
-                  verification.passed
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-amber-500/15 text-amber-300"
+                className={`inline-flex items-center gap-1.5 font-mono-code text-[11px] ${
+                  verification.passed ? "text-[#6fae8a]" : "text-[#c4a97d]"
                 }`}
               >
                 <ShieldCheck className="h-3.5 w-3.5" />
                 {verification.revised
-                  ? "已自动反思修订并通过自检"
+                  ? "Verified after self-correction"
                   : verification.passed
-                  ? "事实与引用自检通过"
-                  : "存在待核验声明"}
+                  ? "Citations & facts verified"
+                  : "Unverified claims flagged"}
               </span>
             ) : report ? (
-              <span className="inline-flex items-center gap-1.5 text-slate-400">
-                <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
-                点击正文中的 <span className="font-mono text-blue-300">[1]</span> 可联动定位右侧来源
+              <span className="text-[11px] text-[#7a7670]">
+                Click inline <span className="font-mono-code text-[#c4a97d]">[1]</span> to focus source evidence
               </span>
             ) : (
-              <span className="text-slate-500">等待报告生成...</span>
+              <span className="text-[11px] text-[#59554f]">Awaiting synthesis...</span>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {status === "completed" && report && onApplyToWorkspace && (
+              <>
+                <label className="inline-flex items-center gap-1 rounded-[4px] border border-[#262421] bg-[#141312] px-2 py-1 font-mono-code text-[10px] text-[#9f9a91] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={useWorktree}
+                    onChange={(e) => setUseWorktree(e.target.checked)}
+                    className="accent-[#c4a97d]"
+                  />
+                  <GitBranch className="h-3 w-3 text-[#c4a97d]" />
+                  Worktree
+                </label>
+                <button
+                  type="button"
+                  disabled={applyingToWorkspace}
+                  onClick={() => void onApplyToWorkspace(useWorktree)}
+                  className="inline-flex items-center gap-1.5 rounded-[4px] bg-[#f5f3ee] px-2.5 py-1 text-[11px] font-medium text-[#0a0a0a] transition hover:bg-[#e5e1d8] disabled:opacity-40"
+                >
+                  {applyingToWorkspace ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <ArrowRight className="h-3 w-3" />
+                  )}
+                  Apply to Workspace
+                </button>
+              </>
+            )}
             <button
               type="button"
               disabled={!report}
               onClick={handleCopy}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-[4px] border border-[#262421] bg-[#141312] px-2.5 py-1 text-[11px] text-[#ccc8bf] transition hover:border-[#3a3732] hover:text-[#f5f3ee] disabled:opacity-35"
             >
               {copied ? (
                 <>
-                  <Check className="h-3.5 w-3.5 text-emerald-400" />
-                  已复制
+                  <Check className="h-3 w-3 text-[#6fae8a]" />
+                  Copied
                 </>
               ) : (
                 <>
-                  <Copy className="h-3.5 w-3.5" />
-                  复制 Markdown
+                  <Copy className="h-3 w-3" />
+                  Copy MD
                 </>
               )}
             </button>
@@ -157,10 +183,10 @@ export function ReportViewer({
               type="button"
               disabled={!report}
               onClick={handleDownload}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-[4px] border border-[#262421] bg-[#141312] px-2.5 py-1 text-[11px] text-[#ccc8bf] transition hover:border-[#3a3732] hover:text-[#f5f3ee] disabled:opacity-35"
             >
-              <Download className="h-3.5 w-3.5" />
-              导出 .md
+              <Download className="h-3 w-3" />
+              Export .md
             </button>
           </div>
         </div>
@@ -185,12 +211,12 @@ export function ReportViewer({
                           type="button"
                           onClick={() => focusCitation(citeId)}
                           onMouseEnter={() => setActiveCiteId(citeId)}
-                          className={`mx-0.5 inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold transition cursor-pointer ${
+                          className={`mx-0.5 inline-flex items-center rounded-[3px] px-1.5 py-0.5 font-mono-code text-[11px] font-medium transition cursor-pointer ${
                             isSelected
-                              ? "bg-blue-500 text-white shadow-sm"
-                              : "bg-blue-500/20 text-blue-300 hover:bg-blue-500/40"
+                              ? "bg-[#c4a97d] text-[#0a0a0a]"
+                              : "border border-[#363128] bg-[#1a1712] text-[#c4a97d] hover:border-[#c4a97d]"
                           }`}
-                          title={evidenceMap.get(citeId)?.title || `查看证据 [${citeId}]`}
+                          title={evidenceMap.get(citeId)?.title || `Evidence [${citeId}]`}
                         >
                           [{children}]
                         </button>
@@ -207,17 +233,17 @@ export function ReportViewer({
                 {linkedReport}
               </ReactMarkdown>
               {isStreaming && (
-                <span className="inline-block h-4 w-2 animate-pulse bg-blue-400 align-middle ml-1" />
+                <span className="ml-1 inline-block h-3.5 w-[2px] animate-pulse bg-[#c4a97d] align-middle" />
               )}
             </article>
           ) : (
-            <div className="py-12 text-center text-sm text-slate-400">
-              报告尚未生成（当前状态：{status}）
+            <div className="py-12 text-center text-xs text-[#59554f]">
+              Report pending (status: {status})
             </div>
           )}
         </div>
 
-        {/* Follow-up Deep Dive Box */}
+        {/* Follow-up Deep Dive Composer */}
         {status === "completed" && onFollowUp && (
           <form
             onSubmit={async (e) => {
@@ -227,11 +253,11 @@ export function ReportViewer({
               setFollowUpText("");
               await onFollowUp(q);
             }}
-            className="border-t border-slate-800 bg-slate-950/60 p-4 space-y-2.5 rounded-b-xl"
+            className="border-t border-[#1f1e1c] bg-[#0a0a0a] p-4 space-y-2.5 rounded-b-[6px]"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-slate-300">
-                追问与局部深挖（复用当前证据库 + 定向补充检索）
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="font-mono-code uppercase tracking-[0.1em] text-[#7a7670]">
+                Follow-up Deep Dive
               </span>
               <div className="flex flex-wrap gap-1.5">
                 {[
@@ -242,7 +268,7 @@ export function ReportViewer({
                     key={preset}
                     type="button"
                     onClick={() => setFollowUpText(preset)}
-                    className="rounded-full border border-slate-800 bg-slate-900 px-2.5 py-0.5 text-[11px] text-slate-400 hover:border-slate-600 hover:text-slate-200"
+                    className="rounded-[4px] border border-[#242320] bg-[#121211] px-2 py-0.5 text-[11px] text-[#858078] transition hover:border-[#3a3732] hover:text-[#f5f3ee]"
                   >
                     {preset}
                   </button>
@@ -254,69 +280,69 @@ export function ReportViewer({
                 type="text"
                 value={followUpText}
                 onChange={(e) => setFollowUpText(e.target.value)}
-                placeholder="针对报告中的某一部分继续深挖..."
-                className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs text-slate-100 outline-none focus:border-blue-500 placeholder:text-slate-500"
+                placeholder="针对报告某一部分继续定向深挖..."
+                className="flex-1 rounded-[5px] border border-[#282623] bg-[#121211] px-3 py-2 text-xs text-[#f5f3ee] outline-none placeholder:text-[#59554f] focus:border-[#49443c]"
               />
               <button
                 type="submit"
                 disabled={followUpLoading || !followUpText.trim()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-[5px] bg-[#f5f3ee] px-3.5 py-2 text-xs font-medium text-[#0a0a0a] transition hover:bg-[#e5e1d8] disabled:bg-[#242320] disabled:text-[#59554f]"
               >
                 {followUpLoading ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
-                  <Send className="h-3.5 w-3.5" />
+                  <ArrowUp className="h-3.5 w-3.5 stroke-[2.2]" />
                 )}
-                定向深挖
+                Deep Dive
               </button>
             </div>
           </form>
         )}
       </div>
 
-      {/* Right Evidence Panel with Active Citation Preview */}
+      {/* Right Evidence Rail */}
       <div className="space-y-3">
         <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            溯源证据库 ({evidences.length})
+          <span className="font-mono-code text-[10px] font-medium uppercase tracking-[0.16em] text-[#7a7670]">
+            Evidence Catalog · {evidences.length}
           </span>
           {activeEvidence && (
             <button
               type="button"
               onClick={() => setActiveCiteId(null)}
-              className="text-[11px] text-slate-400 hover:text-slate-200"
+              className="text-[11px] text-[#7a7670] hover:text-[#f5f3ee]"
             >
-              清除高亮
+              Clear
             </button>
           )}
         </div>
 
         {activeEvidence && (
-          <div className="rounded-xl border border-blue-500/60 bg-blue-950/35 p-3.5 space-y-1.5">
+          <div className="rounded-[5px] border border-[#3a3328] border-l-2 border-l-[#c4a97d] bg-[#14120f] p-3.5 space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-blue-300">
-                当前聚焦来源 [{activeEvidence.id}]
+              <span className="font-mono-code text-[10px] uppercase tracking-wider text-[#c4a97d]">
+                Focused Source [{activeEvidence.id}]
               </span>
               {activeEvidence.url && (
                 <a
                   href={activeEvidence.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] text-blue-300 hover:underline"
+                  className="inline-flex items-center gap-1 text-[11px] text-[#c4a97d] hover:underline"
                 >
-                  打开原文 <ExternalLink className="h-3 w-3" />
+                  Open <ExternalLink className="h-3 w-3" />
                 </a>
               )}
             </div>
-            <div className="text-xs font-semibold text-slate-100">{activeEvidence.title}</div>
-            <p className="text-[11px] text-slate-300 leading-relaxed">{activeEvidence.snippet}</p>
+            <div className="text-xs font-medium text-[#f5f3ee]">{activeEvidence.title}</div>
+            <p className="text-[11px] text-[#aba69d] leading-relaxed">{activeEvidence.snippet}</p>
           </div>
         )}
 
-        <div className="space-y-2.5 max-h-[680px] overflow-y-auto pr-1">
+        <div className="space-y-2 max-h-[680px] overflow-y-auto pr-1">
           {evidences.length === 0 ? (
-            <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 text-xs text-slate-500">
-              等待 Sub-Agent 收集证据...
+            <div className="rounded-[5px] border border-dashed border-[#242320] p-4 text-xs text-[#59554f]">
+              Awaiting sub-agent evidence collection...
             </div>
           ) : (
             evidences.map((ev) => {
@@ -328,14 +354,14 @@ export function ReportViewer({
                     cardRefs.current[ev.id] = el;
                   }}
                   onClick={() => setActiveCiteId(ev.id)}
-                  className={`rounded-xl border p-3.5 space-y-1.5 transition cursor-pointer ${
+                  className={`rounded-[5px] border p-3.5 space-y-1.5 transition cursor-pointer ${
                     isHighlighted
-                      ? "border-blue-500 bg-blue-950/30 ring-1 ring-blue-500/50"
-                      : "border-slate-800 bg-slate-900/70 hover:border-slate-700"
+                      ? "border-[#c4a97d]/70 bg-[#151310]"
+                      : "border-[#1f1e1c] bg-[#0e0e0d] hover:border-[#32302c]"
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <span className="rounded bg-blue-600/20 px-1.5 py-0.5 font-mono text-[11px] text-blue-300">
+                    <span className="rounded-[3px] border border-[#2c2a26] bg-[#161513] px-1.5 py-0.5 font-mono-code text-[10px] text-[#c4a97d]">
                       [{ev.id}]
                     </span>
                     {ev.url && (
@@ -344,14 +370,14 @@ export function ReportViewer({
                         target="_blank"
                         rel="noreferrer"
                         onClick={(e) => e.stopPropagation()}
-                        className="inline-flex items-center gap-1 text-[11px] text-blue-400 hover:underline"
+                        className="inline-flex items-center gap-1 text-[11px] text-[#858078] hover:text-[#c4a97d]"
                       >
-                        来源 <ExternalLink className="h-3 w-3" />
+                        Source <ExternalLink className="h-3 w-3" />
                       </a>
                     )}
                   </div>
-                  <div className="text-xs font-semibold text-slate-200">{ev.title}</div>
-                  <p className="text-[11px] text-slate-400 leading-relaxed">{ev.snippet}</p>
+                  <div className="text-xs font-medium text-[#e6e2da]">{ev.title}</div>
+                  <p className="text-[11px] text-[#7a7670] leading-relaxed">{ev.snippet}</p>
                 </div>
               );
             })

@@ -1,7 +1,9 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import { Check, Circle, Loader2, Trash2, X } from "lucide-react";
 import type {
+  DiffFileEntry,
   PlanStep,
   SubagentActivity,
   TerminalChunk,
@@ -14,6 +16,11 @@ import { DiffViewer } from "./DiffViewer";
 
 export type InspectorTab = "plan" | "diff" | "terminal" | "preview" | "traces";
 
+export interface LineRange {
+  start: number;
+  end: number;
+}
+
 interface InspectorPaneProps {
   activeTab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
@@ -22,15 +29,21 @@ interface InspectorPaneProps {
   tools: ToolMetadata[];
   mcpServers: string[];
   diffText: string;
+  diffFiles?: DiffFileEntry[];
   checkpointId?: string | null;
   diffLoading: boolean;
   undoing: boolean;
+  committing?: boolean;
   onRefreshDiff: () => void;
   onUndo: () => void;
+  onUndoFile?: (path: string) => void;
+  onOpenFile?: (path: string) => void;
+  onCommit?: (message: string) => Promise<void>;
   terminalLogs: TerminalChunk[];
   onClearTerminal: () => void;
   filePreview: WorkspaceFileContent | null;
   filePreviewLoading: boolean;
+  highlightLines?: LineRange | null;
   traces: TracesResponse | null;
 }
 
@@ -42,17 +55,34 @@ export function InspectorPane({
   tools,
   mcpServers,
   diffText,
+  diffFiles,
   checkpointId,
   diffLoading,
   undoing,
+  committing,
   onRefreshDiff,
   onUndo,
+  onUndoFile,
+  onOpenFile,
+  onCommit,
   terminalLogs,
   onClearTerminal,
   filePreview,
   filePreviewLoading,
+  highlightLines,
   traces,
 }: InspectorPaneProps) {
+  const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  // Smooth-scroll to highlighted line whenever Code tab / file / line target changes
+  useEffect(() => {
+    if (activeTab !== "preview" || !highlightLines || !filePreview) return;
+    const el = lineRefs.current[highlightLines.start];
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [activeTab, filePreview, highlightLines]);
+
   const tabs: { id: InspectorTab; label: string; count?: number }[] = [
     { id: "plan", label: "Plan", count: planSteps.length || undefined },
     { id: "diff", label: "Diff" },
@@ -180,11 +210,16 @@ export function InspectorPane({
         {activeTab === "diff" && (
           <DiffViewer
             diffText={diffText}
+            diffFiles={diffFiles}
             checkpointId={checkpointId}
             loading={diffLoading}
             undoing={undoing}
+            committing={committing}
             onRefresh={onRefreshDiff}
             onUndo={onUndo}
+            onUndoFile={onUndoFile}
+            onOpenFile={onOpenFile}
+            onCommit={onCommit}
           />
         )}
 
@@ -226,36 +261,66 @@ export function InspectorPane({
 
         {activeTab === "preview" && (
           <div className="flex h-full flex-col">
-            <div className="flex items-center justify-between border-b border-[#1f1e1c] px-3.5 py-2 text-xs">
+            <div className="flex items-center justify-between gap-2 border-b border-[#1f1e1c] px-3.5 py-2 text-xs">
               <span className="truncate font-mono-code text-[11px] text-[#e6e2da]">
                 {filePreview ? filePreview.path : "No file selected"}
               </span>
-              {filePreview && (
-                <span className="font-mono-code text-[10px] text-[#59554f]">
-                  {(filePreview.size_bytes / 1024).toFixed(1)} KB
-                </span>
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                {highlightLines && (
+                  <span className="rounded-[3px] border border-[#c4a97d]/40 bg-[#c4a97d]/10 px-1.5 py-0.5 font-mono-code text-[10px] text-[#c4a97d]">
+                    L{highlightLines.start}
+                    {highlightLines.end > highlightLines.start ? `-${highlightLines.end}` : ""}
+                  </span>
+                )}
+                {filePreview && (
+                  <span className="font-mono-code text-[10px] text-[#59554f]">
+                    {(filePreview.size_bytes / 1024).toFixed(1)} KB
+                  </span>
+                )}
+              </div>
             </div>
-            <div className="flex-1 overflow-auto bg-[#080808] p-3 font-mono-code text-[11px] leading-5">
+            <div className="flex-1 overflow-auto bg-[#080808] py-2 font-mono-code text-[11px] leading-5">
               {filePreviewLoading ? (
-                <div className="flex items-center gap-2 text-[#858078]">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <div className="flex items-center gap-2 px-3.5 py-3 text-[#858078]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#c4a97d]" />
                   Loading...
                 </div>
               ) : !filePreview ? (
-                <div className="py-12 text-center text-xs text-[#59554f]">
-                  Select any file in the left Files tree to inspect.
+                <div className="py-12 px-4 text-center text-xs text-[#59554f]">
+                  Click any file in the Files tree or any <code className="text-[#c4a97d]">file.py:line</code> reference in chat to inspect.
                 </div>
               ) : (
                 <pre className="text-[#ccc8bf] whitespace-pre">
-                  {filePreview.content.split("\n").map((line, i) => (
-                    <div key={i} className="flex hover:bg-[#141312]">
-                      <span className="w-9 shrink-0 select-none pr-3 text-right text-[#47443f]">
-                        {i + 1}
-                      </span>
-                      <span>{line}</span>
-                    </div>
-                  ))}
+                  {filePreview.content.split("\n").map((line, i) => {
+                    const lineNo = i + 1;
+                    const isHighlighted =
+                      highlightLines !== null &&
+                      highlightLines !== undefined &&
+                      lineNo >= highlightLines.start &&
+                      lineNo <= highlightLines.end;
+                    return (
+                      <div
+                        key={lineNo}
+                        ref={(el) => {
+                          lineRefs.current[lineNo] = el;
+                        }}
+                        className={`flex px-2 ${
+                          isHighlighted
+                            ? "border-l-2 border-[#c4a97d] bg-[#c4a97d]/12 text-[#f5f3ee]"
+                            : "border-l-2 border-transparent hover:bg-[#141312]"
+                        }`}
+                      >
+                        <span
+                          className={`w-9 shrink-0 select-none pr-3 text-right ${
+                            isHighlighted ? "text-[#c4a97d] font-semibold" : "text-[#47443f]"
+                          }`}
+                        >
+                          {lineNo}
+                        </span>
+                        <span>{line}</span>
+                      </div>
+                    );
+                  })}
                 </pre>
               )}
             </div>

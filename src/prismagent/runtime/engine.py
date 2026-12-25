@@ -11,6 +11,7 @@ from prismagent.config import Settings
 from prismagent.core.checkpoint import CheckpointManager
 from prismagent.core.context import ContextEngine, DoomLoopDetector
 from prismagent.core.store import StateStore
+from prismagent.core.worktree import WorktreeManager
 from prismagent.llm.client import ModelRouter, StreamCallbacks
 from prismagent.runtime.prompt_builder import (
     build_static_system_prompt,
@@ -81,6 +82,7 @@ class AgentRuntime:
         self.checkpoints = CheckpointManager(
             backup_base_dir=self.settings.artifacts_dir.parent / "checkpoints"
         )
+        self.worktrees = WorktreeManager(self.workspace_root)
         self.context_engine = ContextEngine(
             artifacts_dir=self.settings.artifacts_dir,
             max_tokens=self.settings.max_context_tokens,
@@ -88,7 +90,10 @@ class AgentRuntime:
         self.file_state = WorkspaceFileState()
         self.task_manager = TaskManager()
         self.plan_tool = UpdatePlanTool()
-        self.tools = self._build_tool_registry(extra_tools)
+        self._extra_tools = extra_tools
+        self.tools = self._build_tool_registry(self.workspace_root, extra_tools)
+        # Per-worktree isolated registries & policies keyed by resolved path
+        self._scoped_tools: dict[Path, tuple[ToolRegistry, PolicyEngine, UpdatePlanTool, InvokeSubagentTool]] = {}
 
         # In-memory reactive primitives per session
         self._event_queues: dict[str, list[asyncio.Queue[AgentEvent]]] = {}
@@ -97,19 +102,27 @@ class AgentRuntime:
         self._approval_futures: dict[tuple[str, str], asyncio.Future[tuple[ApprovalDecision, str]]] = {}
         self._active_tasks: dict[str, asyncio.Task[AgentSession]] = {}
 
-    def _build_tool_registry(self, extra_tools: ToolRegistry | None = None) -> ToolRegistry:
+    def _build_tool_registry(
+        self,
+        target_root: Path,
+        extra_tools: ToolRegistry | None = None,
+        plan_tool: UpdatePlanTool | None = None,
+        file_state: WorkspaceFileState | None = None,
+    ) -> ToolRegistry:
         reg = ToolRegistry(timeout_seconds=self.settings.tool_timeout_seconds)
         offline_mock = self.settings.llm_provider == "mock"
+        fs_state = file_state or self.file_state
+        p_tool = plan_tool or self.plan_tool
 
-        # Workspace tools
-        reg.register(ReadFileTool(self.workspace_root, self.file_state))
-        reg.register(WriteFileTool(self.workspace_root, self.file_state))
-        reg.register(EditFileTool(self.workspace_root, self.file_state))
-        reg.register(GlobFilesTool(self.workspace_root))
-        reg.register(GrepSearchTool(self.workspace_root, self.settings.artifacts_dir))
+        # Workspace tools bound strictly to target_root (main repo or isolated worktree)
+        reg.register(ReadFileTool(target_root, fs_state))
+        reg.register(WriteFileTool(target_root, fs_state))
+        reg.register(EditFileTool(target_root, fs_state))
+        reg.register(GlobFilesTool(target_root))
+        reg.register(GrepSearchTool(target_root, self.settings.artifacts_dir))
         reg.register(
             RunCommandTool(
-                workspace_root=self.workspace_root,
+                workspace_root=target_root,
                 artifacts_dir=self.settings.artifacts_dir,
                 sandbox=self.sandbox,
                 task_manager=self.task_manager,
@@ -117,7 +130,7 @@ class AgentRuntime:
             )
         )
         reg.register(ManageTaskTool(self.task_manager))
-        reg.register(self.plan_tool)
+        reg.register(p_tool)
 
         # Research & artifact tools
         reg.register(
@@ -152,13 +165,51 @@ class AgentRuntime:
                     reg.register(tool)
 
         # Subagent delegation tool
-        self.subagent_tool = InvokeSubagentTool(
+        sub_tool = InvokeSubagentTool(
             settings=self.settings,
             router=self.router,
             parent_tools=reg,
         )
-        reg.register(self.subagent_tool)
+        if target_root == self.workspace_root:
+            self.subagent_tool = sub_tool
+        reg.register(sub_tool)
         return reg
+
+    def _get_session_scope(
+        self, session: AgentSession
+    ) -> tuple[Path, ToolRegistry, PolicyEngine, UpdatePlanTool, InvokeSubagentTool]:
+        """Return workspace_root, ToolRegistry, and PolicyEngine scoped to the session (supports isolated worktrees)."""
+        sess_root = Path(session.workspace_root).resolve()
+        if sess_root == self.workspace_root:
+            return (
+                self.workspace_root,
+                self.tools,
+                self.policy,
+                self.plan_tool,
+                self.subagent_tool,
+            )
+        cached = self._scoped_tools.get(sess_root)
+        if cached is not None:
+            reg, pol, p_tool, s_tool = cached
+            s_tool.router = self.router
+            return sess_root, reg, pol, p_tool, s_tool
+
+        p_tool = UpdatePlanTool()
+        fs_state = WorkspaceFileState()
+        reg = self._build_tool_registry(
+            sess_root,
+            extra_tools=self.tools,
+            plan_tool=p_tool,
+            file_state=fs_state,
+        )
+        pol = PolicyEngine(
+            workspace_root=sess_root,
+            sandbox_enabled=self.sandbox.name != "noop",
+        )
+        s_tool = reg.get("invoke_subagent")
+        assert isinstance(s_tool, InvokeSubagentTool)
+        self._scoped_tools[sess_root] = (reg, pol, p_tool, s_tool)
+        return sess_root, reg, pol, p_tool, s_tool
 
     # =====================================================================
     # Pub/Sub & Reactive Control
@@ -230,18 +281,81 @@ class AgentRuntime:
         title: str = "New Session",
         mode: SessionMode = "code",
         approval_mode: ApprovalMode | None = None,
+        isolated_worktree: bool = False,
+        initial_context_message: str | None = None,
+        source_research_id: str | None = None,
     ) -> AgentSession:
-        sys_prompt = build_static_system_prompt(self.workspace_root)
+        session_id = f"ag_{uuid.uuid4().hex[:10]}"
+        target_root = self.workspace_root
+        wt_branch: str | None = None
+        wt_path_str: str | None = None
+
+        if isolated_worktree:
+            wt = await self.worktrees.create(session_id)
+            target_root = wt.path
+            wt_branch = wt.branch
+            wt_path_str = str(wt.path)
+
+        sys_prompt = build_static_system_prompt(target_root)
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+        if initial_context_message:
+            messages.append({"role": "user", "content": initial_context_message})
+
         session = AgentSession(
-            session_id=f"ag_{uuid.uuid4().hex[:10]}",
+            session_id=session_id,
             title=title,
-            workspace_root=str(self.workspace_root),
+            workspace_root=str(target_root),
             mode=mode,
             approval_mode=approval_mode or self.settings.approval_mode,
-            messages=[{"role": "system", "content": sys_prompt}],
+            messages=messages,
+            worktree_branch=wt_branch,
+            worktree_path=wt_path_str,
+            source_research_id=source_research_id,
         )
+        # Create an initial checkpoint for isolated worktrees so diffs are immediately trackable
+        if isolated_worktree:
+            ckpt = await self.checkpoints.create(
+                session_id=session_id,
+                workspace_root=target_root,
+                label=f"worktree init ({wt_branch})",
+            )
+            await self.store.save_checkpoint(ckpt)
+            session.active_checkpoint_id = ckpt.checkpoint_id
+
         await self.store.save_agent_session(session)
         return session
+
+    async def merge_session_worktree(
+        self, session_id: str, commit_message: str | None = None
+    ) -> dict[str, str]:
+        session = await self.store.get_agent_session(session_id)
+        if session is None:
+            raise ValueError(f"Session '{session_id}' not found.")
+        if not session.worktree_path or not session.worktree_branch:
+            raise ValueError("This session is not running in an isolated worktree.")
+        res = await self.worktrees.merge_to_main(
+            worktree_path=Path(session.worktree_path),
+            branch=session.worktree_branch,
+            commit_message=commit_message,
+        )
+        await self._emit(session_id, "worktree_merged", res)
+        return res
+
+    async def remove_session_worktree(self, session_id: str) -> str:
+        session = await self.store.get_agent_session(session_id)
+        if session is None:
+            raise ValueError(f"Session '{session_id}' not found.")
+        if not session.worktree_path:
+            raise ValueError("This session has no isolated worktree.")
+        wt_path = Path(session.worktree_path).resolve()
+        msg = await self.worktrees.remove(wt_path, branch=session.worktree_branch)
+        self._scoped_tools.pop(wt_path, None)
+        session.worktree_path = None
+        session.worktree_branch = None
+        session.workspace_root = str(self.workspace_root)
+        await self.store.save_agent_session(session)
+        await self._emit(session_id, "worktree_removed", {"message": msg})
+        return msg
 
     async def update_session_settings(
         self,
@@ -284,6 +398,61 @@ class AgentRuntime:
             return None, ""
         return ckpt.checkpoint_id, await self.checkpoints.diff_since(ckpt)
 
+    async def get_diff_structured(
+        self, session_id: str
+    ) -> tuple[str | None, str, list[dict[str, Any]]]:
+        ckpt_id, diff_text = await self.get_diff(session_id)
+        files = self.checkpoints.split_unified_diff(diff_text)
+        return ckpt_id, diff_text, files
+
+    async def undo_file(
+        self, session_id: str, path: str, checkpoint_id: str | None = None
+    ) -> str:
+        session = await self.store.get_agent_session(session_id)
+        if session is None:
+            raise ValueError(f"Session '{session_id}' not found.")
+        target_id = checkpoint_id or session.active_checkpoint_id
+        if not target_id:
+            raise ValueError("No checkpoint available to revert file.")
+        ckpt = await self.store.get_checkpoint(target_id)
+        if ckpt is None:
+            raise ValueError(f"Checkpoint '{target_id}' not found.")
+        msg = await self.checkpoints.restore_file(ckpt, path)
+        await self._emit(
+            session_id,
+            "file_reverted",
+            {"checkpoint_id": ckpt.checkpoint_id, "path": path, "message": msg},
+        )
+        return msg
+
+    async def commit_workspace(
+        self, session_id: str, message: str, paths: list[str] | None = None
+    ) -> dict[str, str]:
+        session = await self.store.get_agent_session(session_id)
+        if session is None:
+            raise ValueError(f"Session '{session_id}' not found.")
+        sess_root = Path(session.workspace_root).resolve()
+        result = await self.checkpoints.commit_changes(
+            workspace_root=sess_root,
+            message=message,
+            paths=paths,
+        )
+        # Refresh checkpoint baseline to the newly committed tree
+        new_ckpt = await self.checkpoints.create(
+            session_id=session_id,
+            workspace_root=sess_root,
+            label=f"commit {result['commit_sha']}: {message[:60]}",
+        )
+        await self.store.save_checkpoint(new_ckpt)
+        session.active_checkpoint_id = new_ckpt.checkpoint_id
+        await self.store.save_agent_session(session)
+        await self._emit(
+            session_id,
+            "workspace_committed",
+            {**result, "checkpoint_id": new_ckpt.checkpoint_id},
+        )
+        return result
+
     async def undo(self, session_id: str, checkpoint_id: str | None = None) -> str:
         session = await self.store.get_agent_session(session_id)
         if session is None:
@@ -309,8 +478,16 @@ class AgentRuntime:
     # Core Multi-Turn ReAct Execution Loop
     # =====================================================================
 
-    def start_turn_background(self, session_id: str, user_input: str) -> asyncio.Task[AgentSession]:
-        task = asyncio.create_task(self.run_turn(session_id, user_input))
+    def start_turn_background(
+        self,
+        session_id: str,
+        user_input: str,
+        tier: str = "reasoning",
+        images: list[dict[str, Any]] | None = None,
+    ) -> asyncio.Task[AgentSession]:
+        task = asyncio.create_task(
+            self.run_turn(session_id, user_input, tier=tier, images=images)
+        )
         self._active_tasks[session_id] = task
         task.add_done_callback(lambda _t: self._active_tasks.pop(session_id, None))
         return task
@@ -320,6 +497,7 @@ class AgentRuntime:
         session_id: str,
         user_input: str,
         tier: str = "reasoning",
+        images: list[dict[str, Any]] | None = None,
     ) -> AgentSession:
         session = await self.store.get_agent_session(session_id)
         if session is None:
@@ -328,6 +506,10 @@ class AgentRuntime:
         cancel_event = asyncio.Event()
         self._cancel_events[session_id] = cancel_event
         turn_id = f"turn_{uuid.uuid4().hex[:8]}"
+
+        sess_root, sess_tools, sess_policy, sess_plan_tool, sess_subagent_tool = (
+            self._get_session_scope(session)
+        )
 
         # Wire live callbacks for update_plan and invoke_subagent
         async def _on_plan(steps: list[PlanStep]) -> None:
@@ -342,26 +524,45 @@ class AgentRuntime:
         async def _on_subagent(payload: dict[str, Any]) -> None:
             await self._emit(session_id, "subagent_event", payload)
 
-        self.plan_tool.set_callback(_on_plan)
-        self.subagent_tool.set_event_callback(_on_subagent)
+        sess_plan_tool.set_callback(_on_plan)
+        sess_subagent_tool.set_event_callback(_on_subagent)
 
-        if session.title == "New Session" and user_input.strip():
-            session.title = user_input.strip()[:60]
+        if session.title == "New Session":
+            clean_title = user_input.strip()
+            if not clean_title and images:
+                clean_title = f"[Image] {images[0].get('name', 'screenshot')}"
+            if clean_title:
+                session.title = clean_title[:60]
 
         # 1. Create non-invasive workspace checkpoint before turn mutations
         ckpt = await self.checkpoints.create(
             session_id=session_id,
-            workspace_root=self.workspace_root,
-            label=user_input.strip()[:80],
+            workspace_root=sess_root,
+            label=(user_input.strip() or "image turn")[:80],
         )
         await self.store.save_checkpoint(ckpt)
         session.active_checkpoint_id = ckpt.checkpoint_id
 
-        # 2. Append user message + dynamic runtime context note (keeps messages[0] cacheable)
+        # 2. Append user message + dynamic runtime context note (supports multimodal images)
         env_note = get_workspace_snapshot_note(
-            self.workspace_root, session.mode, session.approval_mode
+            sess_root, session.mode, session.approval_mode
         )
-        session.messages.append({"role": "user", "content": f"{env_note}\n{user_input}"})
+        text_body = f"{env_note}\n{user_input.strip() or 'Please inspect the attached image(s).'}"
+        valid_images = [
+            img for img in (images or []) if str(img.get("data_url", "")).startswith("data:image/")
+        ]
+        if valid_images:
+            multimodal_content: list[dict[str, Any]] = [{"type": "text", "text": text_body}]
+            for img in valid_images:
+                multimodal_content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": str(img["data_url"])},
+                    }
+                )
+            session.messages.append({"role": "user", "content": multimodal_content})
+        else:
+            session.messages.append({"role": "user", "content": text_body})
         session.status = "running"
         session.error = None
         await self.store.save_agent_session(session)
@@ -410,7 +611,7 @@ class AgentRuntime:
                     await self._emit(session_id, "context_compacted", comp_meta)
 
                 # 5. Filter tool schemas by active mode (plan mode disables write/exec)
-                tool_schemas = self.tools.openai_schemas(mode=session.mode)
+                tool_schemas = sess_tools.openai_schemas(mode=session.mode)
 
                 # 6. Stream LLM response (reasoning + text + tool calls)
                 async def _on_reasoning(delta: str, cur_step: int = step) -> None:
@@ -519,7 +720,9 @@ class AgentRuntime:
                 await self.store.save_agent_session(session)
 
                 # 10. Policy check, HITL approvals, and batched tool execution
-                results = await self._authorize_and_execute(session, resp.tool_calls, cancel_event)
+                results = await self._authorize_and_execute(
+                    session, resp.tool_calls, cancel_event, sess_tools, sess_policy
+                )
                 for res in results:
                     await self.store.add_trace(
                         TraceRecord(
@@ -607,15 +810,19 @@ class AgentRuntime:
 
         finally:
             self._cancel_events.pop(session_id, None)
-            self.plan_tool.set_callback(None)
-            self.subagent_tool.set_event_callback(None)
+            sess_plan_tool.set_callback(None)
+            sess_subagent_tool.set_event_callback(None)
 
     async def _authorize_and_execute(
         self,
         session: AgentSession,
         calls: list[ToolCallRequest],
         cancel_event: asyncio.Event,
+        tools_reg: ToolRegistry | None = None,
+        policy_eng: PolicyEngine | None = None,
     ) -> list[ToolExecutionResult]:
+        active_tools = tools_reg or self.tools
+        active_policy = policy_eng or self.policy
         approved_calls: list[ToolCallRequest] = []
         pre_denied: dict[str, ToolExecutionResult] = {}
 
@@ -623,7 +830,7 @@ class AgentRuntime:
             if cancel_event.is_set():
                 raise asyncio.CancelledError("Cancelled during authorization.")
 
-            tool = self.tools.get(tc.name)
+            tool = active_tools.get(tc.name)
             if tool is None:
                 approved_calls.append(tc)
                 continue
@@ -640,7 +847,7 @@ class AgentRuntime:
                 },
             )
 
-            decision = self.policy.evaluate(
+            decision = active_policy.evaluate(
                 tool_name=tc.name,
                 risk_level=tool.risk_level,
                 arguments=tc.arguments,
@@ -724,7 +931,7 @@ class AgentRuntime:
                 {"stream": stream_name, "chunk": chunk},
             )
 
-        executed_list = await self.tools.execute_batched(approved_calls, on_output=_stream_out)
+        executed_list = await active_tools.execute_batched(approved_calls, on_output=_stream_out)
         executed_map = {r.tool_call_id: r for r in executed_list}
 
         # Preserve exact original tool_call order

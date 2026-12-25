@@ -112,6 +112,9 @@ class AgentSession(BaseModel):
     session_allowlist: list[str] = Field(default_factory=list)
     pending_approvals: list[PendingApproval] = Field(default_factory=list)
     active_checkpoint_id: str | None = None
+    worktree_branch: str | None = None
+    worktree_path: str | None = None
+    source_research_id: str | None = None
     total_tokens: int = 0
     cached_tokens: int = 0
     estimated_cost_usd: float = 0.0

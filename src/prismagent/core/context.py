@@ -37,14 +37,40 @@ class DoomLoopDetector:
         return None
 
 
+def _stringify_content_for_text(content: Any) -> str:
+    """Safely extract text from either string or multimodal list message content."""
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif item.get("type") == "image_url":
+                parts.append("[image attached]")
+        return "\n".join(parts)
+    return str(content or "")
+
+
 def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
-    """Fast conservative token estimator (~3.5 chars/token across code & CJK)."""
+    """Fast conservative token estimator (~3.5 chars/token, ~1000 tokens per attached image)."""
     total_chars = 0
+    image_tokens = 0
     for m in messages:
-        total_chars += len(str(m.get("content", "")))
+        content = m.get("content", "")
+        if isinstance(content, list):
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "text":
+                    total_chars += len(str(item.get("text", "")))
+                elif item.get("type") == "image_url":
+                    image_tokens += 1000
+        else:
+            total_chars += len(str(content))
         if m.get("tool_calls"):
             total_chars += len(json.dumps(m["tool_calls"], ensure_ascii=False))
-    return max(1, int(total_chars / 3.5))
+    return max(1, int(total_chars / 3.5) + image_tokens)
 
 
 def group_atomic_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -221,7 +247,9 @@ class ContextEngine:
                 role = m.get("role", "unknown")
                 name = m.get("name", "")
                 label = f"{role}({name})" if name else role
-                middle_lines.append(f"[{label}]: {str(m.get('content', ''))[:1200]}")
+                middle_lines.append(
+                    f"[{label}]: {_stringify_content_for_text(m.get('content', ''))[:1200]}"
+                )
 
         compaction_prompt = [
             {

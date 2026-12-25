@@ -186,6 +186,22 @@ def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
         return {"_parse_error": str(exc), "_raw": raw_args}
 
 
+def _content_text(content: Any) -> str:
+    if isinstance(content, list):
+        return "\n".join(
+            str(p.get("text", ""))
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text"
+        )
+    return str(content or "")
+
+
+def _count_images(content: Any) -> int:
+    if not isinstance(content, list):
+        return 0
+    return sum(1 for p in content if isinstance(p, dict) and p.get("type") == "image_url")
+
+
 class LLMResponse(BaseModel):
     content: str = ""
     reasoning_content: str = ""
@@ -547,7 +563,14 @@ class OpenAICompatibleClient(BaseLLMClient):
         full_content = "".join(content_parts).strip()
         full_reasoning = "".join([*reasoning_parts, *think_filter.reasoning_parts]).strip()
         if prompt_tokens == 0:
-            prompt_tokens = max(50, sum(len(str(m.get("content", ""))) for m in messages) // 4)
+            prompt_tokens = max(
+                50,
+                sum(
+                    len(_content_text(m.get("content", ""))) // 4
+                    + _count_images(m.get("content", "")) * 1000
+                    for m in messages
+                ),
+            )
         if completion_tokens == 0:
             tc_chars = sum(len(tc.name) + len(str(tc.arguments)) for tc in parsed_tool_calls)
             completion_tokens = max(
@@ -585,17 +608,22 @@ class MockLLMClient(BaseLLMClient):
         json_mode: bool = False,
     ) -> LLMResponse:
         start = time.perf_counter()
-        system_prompt = messages[0].get("content", "") if messages else ""
-        user_messages = [m.get("content", "") for m in messages if m.get("role") == "user"]
-        user_prompt = str(user_messages[-1]) if user_messages else ""
-        first_user_prompt = str(user_messages[0]) if user_messages else ""
+        system_prompt = _content_text(messages[0].get("content", "")) if messages else ""
+        user_messages = [
+            _content_text(m.get("content", "")) for m in messages if m.get("role") == "user"
+        ]
+        user_image_count = sum(
+            _count_images(m.get("content", "")) for m in messages if m.get("role") == "user"
+        )
+        user_prompt = user_messages[-1] if user_messages else ""
+        first_user_prompt = user_messages[0] if user_messages else ""
         tool_messages = [m for m in messages if m.get("role") == "tool"]
         tool_names = {
             t.get("function", {}).get("name", "") for t in (tools or []) if isinstance(t, dict)
         }
 
-        prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
-        prompt_tokens = max(50, prompt_chars // 4)
+        prompt_chars = sum(len(_content_text(m.get("content", ""))) for m in messages)
+        prompt_tokens = max(50, prompt_chars // 4 + user_image_count * 1000)
 
         # 0) LLM-as-a-Judge evaluation call
         if "EVAL_JUDGE" in system_prompt:
@@ -671,6 +699,17 @@ class MockLLMClient(BaseLLMClient):
                 "- Key Findings: retained discovered URLs, file paths, artifact IDs, and facts."
             )
             return self._finish(model, content, [], prompt_tokens, start)
+
+        # 2b) /learn Skill distillation call
+        if "PRISM_LEARNER" in system_prompt:
+            learned = {
+                "name": "verify-before-commit",
+                "description": "Run ruff and pytest checks before committing workspace changes.",
+                "body": "## Steps\n1. Run `ruff check src tests`.\n2. Run `pytest -v`.\n3. Verify clean diff before committing.",
+            }
+            return self._finish(
+                model, json.dumps(learned, ensure_ascii=False), [], prompt_tokens, start
+            )
 
         # 3) ResearcherSubAgent ReAct loop
         if "RESEARCHER_SUBAGENT" in system_prompt:

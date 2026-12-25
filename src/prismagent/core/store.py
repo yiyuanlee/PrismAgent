@@ -285,26 +285,38 @@ class StateStore:
             db.execute(
                 """
                 SELECT session_id, title, workspace_root, mode, approval_mode,
-                       status, created_at, updated_at
+                       status, payload_json, created_at, updated_at
                 FROM agent_sessions ORDER BY updated_at DESC LIMIT ?
                 """,
                 (limit,),
             ) as cursor,
         ):
             rows = await cursor.fetchall()
-            return [
-                {
-                    "session_id": r[0],
-                    "title": r[1],
-                    "workspace_root": r[2],
-                    "mode": r[3],
-                    "approval_mode": r[4],
-                    "status": r[5],
-                    "created_at": r[6],
-                    "updated_at": r[7],
-                }
-                for r in rows
-            ]
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                wt_branch = None
+                source_res = None
+                try:
+                    p = json.loads(r[6])
+                    wt_branch = p.get("worktree_branch")
+                    source_res = p.get("source_research_id")
+                except json.JSONDecodeError:
+                    pass
+                out.append(
+                    {
+                        "session_id": r[0],
+                        "title": r[1],
+                        "workspace_root": r[2],
+                        "mode": r[3],
+                        "approval_mode": r[4],
+                        "status": r[5],
+                        "worktree_branch": wt_branch,
+                        "source_research_id": source_res,
+                        "created_at": r[7],
+                        "updated_at": r[8],
+                    }
+                )
+            return out
 
     async def append_event(
         self, session_id: str, event_type: str, data: dict[str, Any]

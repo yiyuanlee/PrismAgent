@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { CheckCircle2, Plus, Trash2 } from "lucide-react";
+import { Check, Plus, Trash2 } from "lucide-react";
 import type { ResearchPlan, SubTask } from "@/lib/types";
 
 interface HitlPlanEditorProps {
@@ -41,41 +41,39 @@ export function HitlPlanEditor({ plan, submitting, onApprove }: HitlPlanEditorPr
   const validSubtasks = subtasks.filter((s) => s.question.trim().length > 0);
 
   return (
-    <div className="rounded-xl border border-amber-500/40 bg-amber-950/20 p-5 space-y-4">
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-2.5 py-0.5 text-xs font-medium text-amber-300">
-            Human-in-the-Loop 审批暂停
-          </span>
-          <h3 className="mt-2 text-base font-semibold text-slate-100">
-            确认或调整子研究任务（Plan Review）
-          </h3>
-          <p className="text-sm text-slate-400 mt-0.5">{plan.objective}</p>
+    <div className="rounded-[6px] border border-[#332e26] border-l-2 border-l-[#c4a97d] bg-[#131210] p-5 space-y-4">
+      <div className="space-y-1">
+        <div className="font-mono-code text-[10px] uppercase tracking-[0.18em] text-[#c4a97d]">
+          Human-in-the-Loop · Plan Review
         </div>
+        <h3 className="font-editorial text-lg font-normal text-[#f5f3ee]">
+          Confirm or refine research subtasks
+        </h3>
+        <p className="text-xs text-[#858078] leading-relaxed">{plan.objective}</p>
       </div>
 
-      <div className="space-y-2.5">
+      <div className="space-y-2">
         {subtasks.map((st, idx) => (
           <div
             key={st.id}
-            className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/80 p-2.5"
+            className="flex items-center gap-2.5 rounded-[5px] border border-[#242320] bg-[#0b0b0a] px-3 py-2"
           >
-            <span className="text-xs font-mono text-slate-400 w-12 shrink-0">{st.id}</span>
+            <span className="w-12 shrink-0 font-mono-code text-[11px] text-[#7a7670]">{st.id}</span>
             <input
               type="text"
               value={st.question}
               onChange={(e) => updateQuestion(idx, e.target.value)}
               placeholder="输入子研究问题..."
-              className="flex-1 bg-transparent text-sm text-slate-100 outline-none placeholder:text-slate-600"
+              className="flex-1 bg-transparent text-xs text-[#f5f3ee] outline-none placeholder:text-[#59554f]"
             />
             <button
               type="button"
               onClick={() => removeSubtask(idx)}
               disabled={subtasks.length <= 1}
-              className="rounded p-1.5 text-slate-500 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-30"
-              title="移除子任务"
+              className="rounded p-1 text-[#59554f] transition hover:bg-[#1a1917] hover:text-[#d45b66] disabled:opacity-30"
+              title="Remove subtask"
             >
-              <Trash2 className="h-4 w-4" />
+              <Trash2 className="h-3.5 w-3.5" />
             </button>
           </div>
         ))}
@@ -85,20 +83,22 @@ export function HitlPlanEditor({ plan, submitting, onApprove }: HitlPlanEditorPr
         <button
           type="button"
           onClick={addSubtask}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
+          className="inline-flex items-center gap-1.5 rounded-[5px] border border-[#2c2a26] bg-[#171614] px-3 py-1.5 text-xs font-medium text-[#ccc8bf] transition hover:border-[#c4a97d]/50 hover:text-[#f5f3ee]"
         >
           <Plus className="h-3.5 w-3.5" />
-          新增子问题
+          Add Subtask
         </button>
 
         <button
           type="button"
           disabled={submitting || validSubtasks.length === 0}
           onClick={() => onApprove(validSubtasks)}
-          className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-[5px] bg-[#f5f3ee] px-4 py-1.5 text-xs font-medium text-[#0a0a0a] transition hover:bg-[#e5e1d8] disabled:opacity-40"
         >
-          <CheckCircle2 className="h-4 w-4" />
-          {submitting ? "正在恢复执行..." : `批准并并行启动 ${validSubtasks.length} 个 Sub-Agent`}
+          <Check className="h-3.5 w-3.5" />
+          {submitting
+            ? "Resuming..."
+            : `Approve & Dispatch ${validSubtasks.length} Sub-Agents`}
         </button>
       </div>
     </div>

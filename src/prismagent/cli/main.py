@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import threading
+import time
+import webbrowser
 from pathlib import Path
 from typing import Annotated
 
@@ -179,6 +183,41 @@ def serve_api(
 ) -> None:
     """Start the FastAPI backend server for the Next.js Web Console."""
     uvicorn.run("prismagent.api.server:app", host=host, port=port, reload=reload)
+
+
+@app.command("web")
+def launch_web(
+    workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("."),
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", "-p")] = 8000,
+    no_browser: Annotated[
+        bool, typer.Option("--no-browser", help="Do not automatically open the browser.")
+    ] = False,
+) -> None:
+    """Launch PrismAgent Web Console + API in a single command (no Node.js needed)."""
+    os.environ["PRISM_WORKSPACE_ROOT"] = str(workspace.resolve())
+    web_dist = Path(__file__).resolve().parents[1] / "web_dist"
+    url = f"http://{host}:{port}"
+    if not (web_dist / "index.html").exists():
+        console.print(
+            "[yellow]Embedded web bundle not found at src/prismagent/web_dist.[/yellow]\n"
+            "Build it once via:\n"
+            "  cd frontend && PRISM_STATIC_EXPORT=1 npm run build && "
+            "rm -rf ../src/prismagent/web_dist && cp -R out ../src/prismagent/web_dist\n"
+            f"Starting API server anyway on {url}."
+        )
+    else:
+        console.print(
+            f"[bold]PRISM Web Console[/bold] serving [cyan]{workspace.resolve()}[/cyan] at [green]{url}[/green]"
+        )
+        if not no_browser:
+            def _open_later() -> None:
+                time.sleep(1.1)
+                webbrowser.open(url)
+
+            threading.Thread(target=_open_later, daemon=True).start()
+
+    uvicorn.run("prismagent.api.server:app", host=host, port=port, reload=False)
 
 
 @app.command("check")

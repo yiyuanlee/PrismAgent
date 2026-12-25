@@ -149,7 +149,24 @@ async def test_git_shadow_checkpoint_diff_and_undo(tmp_path: Path) -> None:
     assert "+x = 999" in diff_text
     assert "extra.py" in diff_text
 
-    # Undo restores exact workspace state and removes newly created file
+    # Structured per-file diff parsing + single-file surgical revert
+    parsed_files = mgr.split_unified_diff(diff_text)
+    assert len(parsed_files) == 2
+    by_path = {str(item["path"]): item for item in parsed_files}
+    assert by_path["code.py"]["added"] == 1
+    assert by_path["code.py"]["removed"] == 1
+    assert by_path["extra.py"]["status"] == "added"
+
+    # Revert ONLY extra.py, keeping code.py edit intact
+    await mgr.restore_file(ckpt, "extra.py")
+    assert not f2.exists()
+    assert f1.read_text() == "x = 999\n"
+
+    # Commit remaining change cleanly
+    commit_res = await mgr.commit_changes(tmp_path, "feat: update x value")
+    assert len(commit_res["commit_sha"]) >= 6
+
+    # Undo restores exact workspace state to original checkpoint
     msg = await mgr.restore(ckpt)
     assert "Restored workspace" in msg
     assert f1.read_text() == "x = 1\n"

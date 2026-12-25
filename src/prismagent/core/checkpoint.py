@@ -126,6 +126,125 @@ class CheckpointManager:
                 tmp_idx_path.unlink(missing_ok=True)
         return "(Diff preview requires a Git repository.)"
 
+    @staticmethod
+    def split_unified_diff(diff_text: str) -> list[dict[str, object]]:
+        """Split a unified git diff into structured per-file entries with +/- line counts."""
+        if not diff_text.strip() or diff_text.startswith("(Diff preview"):
+            return []
+        chunks: list[list[str]] = []
+        current: list[str] = []
+        for line in diff_text.splitlines():
+            if line.startswith("diff --git "):
+                if current:
+                    chunks.append(current)
+                current = [line]
+            elif current:
+                current.append(line)
+        if current:
+            chunks.append(current)
+
+        files: list[dict[str, object]] = []
+        for block in chunks:
+            header = block[0]
+            # Parse b/<path> from "diff --git a/foo b/foo"
+            parts = header.split(" b/", 1)
+            rel_path = parts[1].strip() if len(parts) == 2 else header
+            status = "modified"
+            added = 0
+            removed = 0
+            for ln in block[1:]:
+                if ln.startswith("new file mode"):
+                    status = "added"
+                elif ln.startswith("deleted file mode"):
+                    status = "deleted"
+                elif ln.startswith("+") and not ln.startswith("+++"):
+                    added += 1
+                elif ln.startswith("-") and not ln.startswith("---"):
+                    removed += 1
+            files.append(
+                {
+                    "path": rel_path,
+                    "status": status,
+                    "added": added,
+                    "removed": removed,
+                    "diff": "\n".join(block),
+                }
+            )
+        return files
+
+    async def restore_file(self, checkpoint: CheckpointRecord, rel_path: str) -> str:
+        """Surgically revert a single workspace file back to its checkpoint state."""
+        root = Path(checkpoint.workspace_root).resolve()
+        target = (root / rel_path).resolve()
+        if not target.is_relative_to(root):
+            raise PermissionError(f"Path escape blocked: '{rel_path}'")
+        norm_rel = target.relative_to(root).as_posix()
+
+        if checkpoint.backend == "git_tree":
+            # Check if file existed in checkpoint tree
+            code_ls, out_ls, _ = await _run_git(
+                ["ls-tree", checkpoint.ref_value, "--", norm_rel], cwd=root
+            )
+            if code_ls != 0 or not out_ls.strip():
+                # File was added after checkpoint -> delete it
+                if target.exists():
+                    target.unlink()
+                return f"Removed newly added file '{norm_rel}'."
+
+            # Extract exact blob contents from checkpoint tree without touching user index
+            code_show, blob_content, err_show = await _run_git(
+                ["show", f"{checkpoint.ref_value}:{norm_rel}"], cwd=root
+            )
+            if code_show != 0:
+                raise RuntimeError(f"Failed to restore '{norm_rel}': {err_show}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(blob_content, encoding="utf-8")
+            return f"Reverted '{norm_rel}' to checkpoint {checkpoint.checkpoint_id}."
+
+        backup_file = Path(checkpoint.ref_value) / norm_rel
+        if backup_file.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(backup_file, target)
+            return f"Reverted '{norm_rel}' from backup checkpoint."
+        if target.exists():
+            target.unlink()
+        return f"Removed newly added file '{norm_rel}'."
+
+    async def commit_changes(
+        self,
+        workspace_root: Path,
+        message: str,
+        paths: list[str] | None = None,
+    ) -> dict[str, str]:
+        """Stage specified paths (or all changes) and create a Git commit."""
+        root = workspace_root.resolve()
+        if not self.is_git_repo(root):
+            raise RuntimeError("Workspace is not a Git repository.")
+        clean_msg = message.strip()
+        if not clean_msg:
+            raise ValueError("Commit message cannot be empty.")
+
+        if paths:
+            safe_paths: list[str] = []
+            for p in paths:
+                resolved = (root / p).resolve()
+                if not resolved.is_relative_to(root):
+                    raise PermissionError(f"Path escape blocked: '{p}'")
+                safe_paths.append(resolved.relative_to(root).as_posix())
+            code_add, _, err_add = await _run_git(["add", "--", *safe_paths], cwd=root)
+        else:
+            code_add, _, err_add = await _run_git(["add", "-A"], cwd=root)
+        if code_add != 0:
+            raise RuntimeError(f"git add failed: {err_add}")
+
+        code_ci, out_ci, err_ci = await _run_git(["commit", "-m", clean_msg], cwd=root)
+        if code_ci != 0:
+            detail = (err_ci or out_ci).strip()
+            raise RuntimeError(f"git commit failed: {detail}")
+
+        _, sha_out, _ = await _run_git(["rev-parse", "--short", "HEAD"], cwd=root)
+        return {"commit_sha": sha_out.strip(), "message": clean_msg, "output": out_ci.strip()}
+
     async def restore(self, checkpoint: CheckpointRecord) -> str:
         root = Path(checkpoint.workspace_root).resolve()
         if checkpoint.backend == "git_tree":

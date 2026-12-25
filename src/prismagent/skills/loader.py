@@ -72,3 +72,36 @@ def discover_skills(workspace_root: Path) -> list[SkillSummary]:
             if summary:
                 seen[summary.name] = summary
     return list(seen.values())
+
+
+def save_workspace_skill(
+    workspace_root: Path,
+    name: str,
+    description: str,
+    body: str,
+) -> SkillSummary:
+    """Create or update a workspace skill under <workspace_root>/.prism/skills/<slug>/SKILL.md."""
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip().lower()).strip("-") or "custom-skill"
+    skill_dir = (workspace_root.resolve() / ".prism" / "skills" / slug).resolve()
+    if not skill_dir.is_relative_to(workspace_root.resolve()):
+        raise PermissionError("Invalid skill path.")
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    skill_md = skill_dir / "SKILL.md"
+    clean_desc = description.strip().replace("\n", " ") or f"Custom skill: {slug}"
+    clean_body = body.strip()
+    content = f"---\nname: {slug}\ndescription: {clean_desc}\n---\n\n{clean_body}\n"
+    skill_md.write_text(content, encoding="utf-8")
+    return SkillSummary(name=slug, description=clean_desc, path=skill_md)
+
+
+def delete_workspace_skill(workspace_root: Path, name: str) -> bool:
+    """Delete a skill stored inside <workspace_root>/.prism/skills/."""
+    import shutil
+
+    skills_root = (workspace_root.resolve() / ".prism" / "skills").resolve()
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip().lower()).strip("-")
+    target = (skills_root / slug).resolve()
+    if not target.is_relative_to(skills_root) or not target.exists():
+        return False
+    shutil.rmtree(target)
+    return True

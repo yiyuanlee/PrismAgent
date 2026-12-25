@@ -183,9 +183,20 @@ export interface PendingApproval {
   created_at: string;
 }
 
+export interface ImageAttachment {
+  name: string;
+  data_url: string;
+}
+
+export interface MultimodalContentPart {
+  type: "text" | "image_url" | string;
+  text?: string;
+  image_url?: { url: string };
+}
+
 export interface AgentMessage {
   role: "system" | "user" | "assistant" | "tool";
-  content: string;
+  content: string | MultimodalContentPart[];
   name?: string;
   tool_call_id?: string;
   tool_calls?: Array<{
@@ -207,6 +218,9 @@ export interface AgentSession {
   session_allowlist: string[];
   pending_approvals: PendingApproval[];
   active_checkpoint_id?: string | null;
+  worktree_branch?: string | null;
+  worktree_path?: string | null;
+  source_research_id?: string | null;
   total_tokens: number;
   cached_tokens: number;
   estimated_cost_usd: number;
@@ -222,6 +236,8 @@ export interface AgentSessionSummary {
   mode: SessionMode;
   approval_mode: ApprovalMode;
   status: AgentSessionStatus;
+  worktree_branch?: string | null;
+  source_research_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -234,10 +250,65 @@ export interface AgentEventRecord {
   timestamp: string;
 }
 
+export interface DiffFileEntry {
+  path: string;
+  status: "added" | "modified" | "deleted" | string;
+  added: number;
+  removed: number;
+  diff: string;
+}
+
 export interface AgentDiffResponse {
   session_id: string;
   checkpoint_id: string | null;
   diff: string;
+  files?: DiffFileEntry[];
+}
+
+export interface RuntimeSettings {
+  llm_provider: "openai_compatible" | "mock";
+  base_url: string;
+  fast_model: string;
+  reasoning_model: string;
+  approval_mode: ApprovalMode;
+  sandbox_backend: string;
+  api_key_configured: boolean;
+  api_key_masked: string;
+  workspace_root: string;
+}
+
+export interface ProbeModelsResponse {
+  ok: boolean;
+  base_url: string;
+  latency_ms: number;
+  models: string[];
+}
+
+export interface SkillItem {
+  name: string;
+  description: string;
+  path: string;
+  scope: "workspace" | "global";
+  content: string;
+}
+
+export interface ExtensionsResponse {
+  instructions: {
+    filename: string;
+    exists: boolean;
+    content: string;
+  };
+  skills: SkillItem[];
+  mcp_servers: string[];
+  mcp_tools: ToolMetadata[];
+}
+
+export interface LearnResponse {
+  target: "skill" | "instructions";
+  name: string;
+  description?: string;
+  path: string;
+  body: string;
 }
 
 export interface TerminalChunk {

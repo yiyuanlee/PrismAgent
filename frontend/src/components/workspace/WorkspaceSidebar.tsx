@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { FileText, Folder, Plus, RefreshCw, Search } from "lucide-react";
+import { FileText, Folder, GitBranch, Plus, RefreshCw, Search } from "lucide-react";
 import type { AgentSessionStatus, AgentSessionSummary, WorkspaceEntry } from "@/lib/types";
 
 interface WorkspaceSidebarProps {
@@ -11,6 +11,7 @@ interface WorkspaceSidebarProps {
   files: WorkspaceEntry[];
   selectedFilePath: string | null;
   onNewSession: () => void;
+  onNewWorktreeSession: () => void;
   onSelectSession: (sessionId: string) => void;
   onSelectFile: (path: string) => void;
   onRefreshFiles: () => void;
@@ -31,6 +32,7 @@ export function WorkspaceSidebar({
   files,
   selectedFilePath,
   onNewSession,
+  onNewWorktreeSession,
   onSelectSession,
   onSelectFile,
   onRefreshFiles,
@@ -77,17 +79,28 @@ export function WorkspaceSidebar({
 
       {tab === "sessions" ? (
         <div className="flex flex-1 flex-col overflow-hidden p-3">
-          {/* High-contrast couture monochrome CTA */}
-          <button
-            type="button"
-            onClick={onNewSession}
-            className="flex items-center justify-center gap-1.5 rounded-[5px] bg-[#f5f3ee] px-3 py-2 text-xs font-medium tracking-wide text-[#0a0a0a] transition hover:bg-[#e5e1d8]"
-          >
-            <Plus className="h-3.5 w-3.5 stroke-[2.2]" />
-            New Thread
-          </button>
+          {/* Primary + Isolated Worktree CTAs */}
+          <div className="grid grid-cols-1 gap-1.5">
+            <button
+              type="button"
+              onClick={onNewSession}
+              className="flex items-center justify-center gap-1.5 rounded-[5px] bg-[#f5f3ee] px-3 py-2 text-xs font-medium tracking-wide text-[#0a0a0a] transition hover:bg-[#e5e1d8]"
+            >
+              <Plus className="h-3.5 w-3.5 stroke-[2.2]" />
+              New Thread
+            </button>
+            <button
+              type="button"
+              onClick={onNewWorktreeSession}
+              className="flex items-center justify-center gap-1.5 rounded-[5px] border border-[#2c2a26] bg-[#141312] px-3 py-1.5 text-[11px] font-medium text-[#c4a97d] transition hover:border-[#c4a97d]/60 hover:text-[#f5f3ee]"
+              title="Spawn an isolated Git worktree branch for parallel conflict-free coding"
+            >
+              <GitBranch className="h-3 w-3" />
+              New Worktree Thread
+            </button>
+          </div>
 
-          <div className="mt-4 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
+          <div className="mt-3.5 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
             {sessions.length === 0 ? (
               <div className="py-10 text-center text-xs text-[#59554f]">No threads yet</div>
             ) : (
@@ -117,9 +130,17 @@ export function WorkspaceSidebar({
                         {s.title || s.session_id}
                       </span>
                     </div>
-                    <div className="mt-1 flex items-center justify-between pl-3.5 font-mono-code text-[10px] text-[#59554f]">
-                      <span>{s.mode}</span>
-                      <span>{s.approval_mode}</span>
+                    <div className="mt-1 flex items-center justify-between gap-1 pl-3.5 font-mono-code text-[10px] text-[#59554f]">
+                      <span className="truncate">
+                        {s.worktree_branch ? (
+                          <span className="text-[#c4a97d]">WT · {s.mode}</span>
+                        ) : s.source_research_id ? (
+                          <span className="text-[#8dc7a3]">RES · {s.mode}</span>
+                        ) : (
+                          s.mode
+                        )}
+                      </span>
+                      <span className="shrink-0">{s.approval_mode}</span>
                     </div>
                   </button>
                 );

@@ -233,3 +233,44 @@ async def test_v2_sessions_api_and_event_persistence(tmp_path: Path) -> None:
         traces_resp = await client.get(f"/api/sessions/{sid}/traces")
         assert traces_resp.status_code == 200
         assert traces_resp.json()["summary"]["llm_calls"] > 0
+
+        # Verify multimodal image attachment turn via POST /api/sessions/{id}/messages
+        prev_count = len((await client.get(f"/api/sessions/{sid}")).json()["messages"])
+        tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        img_send = await client.post(
+            f"/api/sessions/{sid}/messages",
+            json={
+                "content": "Check this UI screenshot",
+                "tier": "reasoning",
+                "images": [{"name": "ui.png", "data_url": tiny_png}],
+            },
+        )
+        assert img_send.status_code == 200
+        for _ in range(40):
+            st2 = (await client.get(f"/api/sessions/{sid}")).json()
+            if st2["status"] == "idle" and len(st2["messages"]) > prev_count:
+                break
+            await asyncio.sleep(0.05)
+        msgs = (await client.get(f"/api/sessions/{sid}")).json()["messages"]
+        assert any(
+            isinstance(m.get("content"), list)
+            and any(p.get("type") == "image_url" for p in m["content"])
+            for m in msgs
+        )
+
+        # Verify GET/PATCH /api/settings hot-updates runtime models
+        s_get = await client.get("/api/settings")
+        assert s_get.status_code == 200
+        assert s_get.json()["llm_provider"] == "mock"
+
+        s_patch = await client.patch(
+            "/api/settings",
+            json={
+                "reasoning_model": "MiniMax-M4",
+                "fast_model": "MiniMax-M3.1-Flash",
+                "persist_env": False,
+            },
+        )
+        assert s_patch.status_code == 200
+        assert s_patch.json()["reasoning_model"] == "MiniMax-M4"
+        assert s_patch.json()["fast_model"] == "MiniMax-M3.1-Flash"

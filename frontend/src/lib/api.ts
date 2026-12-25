@@ -5,8 +5,14 @@ import type {
   AgentSessionSummary,
   ApprovalDecision,
   ApprovalMode,
+  DiffFileEntry,
+  ExtensionsResponse,
   HealthInfo,
+  ImageAttachment,
+  LearnResponse,
+  ProbeModelsResponse,
   ResearchSession,
+  RuntimeSettings,
   SessionMode,
   SessionSummary,
   SubTask,
@@ -16,11 +22,20 @@ import type {
   WorkspaceFilesResponse,
 } from "./types";
 
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
+export function getApiBaseUrl(): string {
+  if (process.env.NEXT_PUBLIC_API_BASE_URL) {
+    return process.env.NEXT_PUBLIC_API_BASE_URL.replace(/\/$/, "");
+  }
+  if (typeof window !== "undefined" && window.location.port !== "3000") {
+    return window.location.origin;
+  }
+  return "http://127.0.0.1:8000";
+}
+
+export const API_BASE_URL = "http://127.0.0.1:8000";
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${API_BASE_URL}${path}`, {
+  const resp = await fetch(`${getApiBaseUrl()}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -40,6 +55,35 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 
 export async function getHealth(): Promise<HealthInfo> {
   return apiFetch<HealthInfo>("/health");
+}
+
+export async function getRuntimeSettings(): Promise<RuntimeSettings> {
+  return apiFetch<RuntimeSettings>("/api/settings");
+}
+
+export async function updateRuntimeSettings(payload: {
+  llm_provider?: "openai_compatible" | "mock";
+  api_key?: string;
+  base_url?: string;
+  fast_model?: string;
+  reasoning_model?: string;
+  approval_mode?: ApprovalMode;
+  persist_env?: boolean;
+}): Promise<RuntimeSettings> {
+  return apiFetch<RuntimeSettings>("/api/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function probeProviderModels(payload?: {
+  base_url?: string;
+  api_key?: string;
+}): Promise<ProbeModelsResponse> {
+  return apiFetch<ProbeModelsResponse>("/api/settings/models", {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
 }
 
 export async function getMountedTools(): Promise<{
@@ -70,12 +114,15 @@ export async function createAgentSession(params?: {
   title?: string;
   mode?: SessionMode;
   approval_mode?: ApprovalMode;
+  isolated_worktree?: boolean;
 }): Promise<{
   session_id: string;
   status: string;
   workspace_root: string;
   mode: SessionMode;
   approval_mode: ApprovalMode;
+  worktree_branch?: string | null;
+  worktree_path?: string | null;
   stream_url: string;
 }> {
   return apiFetch("/api/sessions", {
@@ -84,6 +131,104 @@ export async function createAgentSession(params?: {
       title: params?.title || "New Session",
       mode: params?.mode || "code",
       approval_mode: params?.approval_mode || null,
+      isolated_worktree: Boolean(params?.isolated_worktree),
+    }),
+  });
+}
+
+export async function mergeSessionWorktree(
+  sessionId: string,
+  commitMessage?: string
+): Promise<{ session_id: string; merged: string; branch: string; commit_sha?: string; message: string }> {
+  return apiFetch(`/api/sessions/${sessionId}/worktree/merge`, {
+    method: "POST",
+    body: JSON.stringify({ commit_message: commitMessage ?? null }),
+  });
+}
+
+export async function deleteSessionWorktree(
+  sessionId: string
+): Promise<{ session_id: string; message: string }> {
+  return apiFetch(`/api/sessions/${sessionId}/worktree`, {
+    method: "DELETE",
+  });
+}
+
+export async function learnFromSession(
+  sessionId: string,
+  target: "skill" | "instructions" = "skill",
+  name?: string
+): Promise<LearnResponse> {
+  return apiFetch<LearnResponse>(`/api/sessions/${sessionId}/learn`, {
+    method: "POST",
+    body: JSON.stringify({ target, name: name ?? null }),
+  });
+}
+
+// =====================================================================
+// v0.4 Extensions APIs (PRISM.md, Skills, Live MCP Hot-Mount)
+// =====================================================================
+
+export async function getExtensions(): Promise<ExtensionsResponse> {
+  return apiFetch<ExtensionsResponse>("/api/extensions");
+}
+
+export async function saveInstructions(
+  content: string
+): Promise<{ ok: boolean; filename: string; size_bytes: number }> {
+  return apiFetch("/api/extensions/instructions", {
+    method: "PUT",
+    body: JSON.stringify({ content }),
+  });
+}
+
+export async function saveWorkspaceSkill(payload: {
+  name: string;
+  description: string;
+  body: string;
+}): Promise<{ ok: boolean; name: string; description: string; path: string }> {
+  return apiFetch("/api/extensions/skills", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteWorkspaceSkill(
+  name: string
+): Promise<{ ok: boolean; deleted: string }> {
+  return apiFetch(`/api/extensions/skills/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function connectMcpServer(payload: {
+  name: string;
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+}): Promise<{ ok: boolean; server: string; mounted_tools: string[]; connected_servers: string[] }> {
+  return apiFetch("/api/extensions/mcp", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function applyResearchToWorkspace(
+  researchSessionId: string,
+  params?: { instruction?: string; mode?: SessionMode; isolated_worktree?: boolean }
+): Promise<{
+  session_id: string;
+  source_research_id: string;
+  mode: SessionMode;
+  worktree_branch?: string | null;
+  status: string;
+}> {
+  return apiFetch(`/api/research/${researchSessionId}/apply-to-workspace`, {
+    method: "POST",
+    body: JSON.stringify({
+      instruction: params?.instruction || "",
+      mode: params?.mode || "plan",
+      isolated_worktree: Boolean(params?.isolated_worktree),
     }),
   });
 }
@@ -112,11 +257,12 @@ export async function patchAgentSession(
 export async function sendAgentMessage(
   sessionId: string,
   content: string,
-  tier: "fast" | "reasoning" = "reasoning"
+  tier: "fast" | "reasoning" = "reasoning",
+  images: ImageAttachment[] = []
 ): Promise<{ session_id: string; status: string }> {
   return apiFetch(`/api/sessions/${sessionId}/messages`, {
     method: "POST",
-    body: JSON.stringify({ content, tier }),
+    body: JSON.stringify({ content, tier, images }),
   });
 }
 
@@ -158,6 +304,28 @@ export async function undoAgentSession(
   });
 }
 
+export async function undoAgentFile(
+  sessionId: string,
+  path: string,
+  checkpointId?: string
+): Promise<{ session_id: string; path: string; message: string }> {
+  return apiFetch(`/api/sessions/${sessionId}/undo-file`, {
+    method: "POST",
+    body: JSON.stringify({ path, checkpoint_id: checkpointId ?? null }),
+  });
+}
+
+export async function commitAgentWorkspace(
+  sessionId: string,
+  message: string,
+  paths?: string[]
+): Promise<{ session_id: string; commit_sha: string; message: string; output: string }> {
+  return apiFetch(`/api/sessions/${sessionId}/commit`, {
+    method: "POST",
+    body: JSON.stringify({ message, paths: paths ?? null }),
+  });
+}
+
 export async function getAgentEvents(
   sessionId: string,
   after = 0
@@ -173,7 +341,7 @@ export async function getAgentTraces(sessionId: string): Promise<TracesResponse>
 }
 
 export function getAgentStreamUrl(sessionId: string): string {
-  return `${API_BASE_URL}/api/sessions/${sessionId}/stream`;
+  return `${getApiBaseUrl()}/api/sessions/${sessionId}/stream`;
 }
 
 // =====================================================================
@@ -224,5 +392,5 @@ export async function getTraces(sessionId: string): Promise<TracesResponse> {
 }
 
 export function getStreamUrl(sessionId: string): string {
-  return `${API_BASE_URL}/api/research/${sessionId}/stream`;
+  return `${getApiBaseUrl()}/api/research/${sessionId}/stream`;
 }

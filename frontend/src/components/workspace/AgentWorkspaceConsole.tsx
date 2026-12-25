@@ -1,24 +1,36 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   ArrowRight,
   ArrowUp,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
+  FileText,
+  Folder,
+  GitBranch,
+  GitMerge,
+  ImagePlus,
   Loader2,
   Minimize2,
+  Play,
+  Puzzle,
   RotateCcw,
+  Settings as SettingsIcon,
   Square,
+  Trash2,
   X,
 } from "lucide-react";
 import {
   cancelAgentSession,
+  commitAgentWorkspace,
   compactAgentSession,
   createAgentSession,
+  deleteSessionWorktree,
   getAgentDiff,
   getAgentEvents,
   getAgentSession,
@@ -26,22 +38,29 @@ import {
   getAgentTraces,
   getHealth,
   getMountedTools,
+  learnFromSession,
   listAgentSessions,
   listWorkspaceFiles,
+  mergeSessionWorktree,
   patchAgentSession,
   readWorkspaceFile,
   resolveToolApproval,
   sendAgentMessage,
+  undoAgentFile,
   undoAgentSession,
 } from "@/lib/api";
 import type {
+  AgentMessage,
   AgentSession,
   AgentSessionSummary,
   ApprovalDecision,
   ApprovalMode,
+  DiffFileEntry,
   HealthInfo,
+  ImageAttachment,
   PendingApproval,
   PlanStep,
+  RuntimeSettings,
   SessionMode,
   SubagentActivity,
   TerminalChunk,
@@ -51,7 +70,9 @@ import type {
   WorkspaceFileContent,
 } from "@/lib/types";
 import { ApprovalBanner } from "./ApprovalBanner";
-import { InspectorPane, type InspectorTab } from "./InspectorPane";
+import { ExtensionsModal } from "./ExtensionsModal";
+import { InspectorPane, type InspectorTab, type LineRange } from "./InspectorPane";
+import { SettingsModal } from "./SettingsModal";
 import { WorkspaceSidebar } from "./WorkspaceSidebar";
 
 interface ToolTimelineCard {
@@ -72,6 +93,7 @@ interface ChatTimelineItem {
   id: string;
   content: string;
   reasoning?: string;
+  images?: ImageAttachment[];
 }
 
 type StreamTimelineEntry = ChatTimelineItem | ToolTimelineCard;
@@ -82,19 +104,72 @@ const QUICK_PROMPTS = [
   "审查安全策略与沙箱实现，列出可加固的边界条件",
 ];
 
-const MARKDOWN_COMPONENTS = {
-  table: ({ children, ...props }: React.TableHTMLAttributes<HTMLTableElement>) => (
-    <div className="markdown-table-wrap">
-      <table {...props}>{children}</table>
-    </div>
-  ),
-};
+// Matches e.g. src/prismagent/api/server.py:120, runtime/engine.py:133-145, config.py#L19-L25
+const FILE_REF_RE =
+  /^([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?:(?::|#L?)(\d+)(?:[-–]L?(\d+))?)?$/;
+
+function resolveWorkspaceRef(
+  rawText: string,
+  entries: WorkspaceEntry[]
+): { path: string; range: LineRange | null } | null {
+  const cleaned = rawText.trim().replace(/^@/, "");
+  const m = FILE_REF_RE.exec(cleaned);
+  if (!m) return null;
+  const candidatePath = m[1];
+  const startLine = m[2] ? parseInt(m[2], 10) : null;
+  const endLine = m[3] ? parseInt(m[3], 10) : startLine;
+
+  const fileList = entries.filter((e) => !e.is_dir);
+  const exact = fileList.find((e) => e.path === candidatePath);
+  if (exact) {
+    return {
+      path: exact.path,
+      range: startLine ? { start: startLine, end: endLine || startLine } : null,
+    };
+  }
+  const suffix = fileList.find(
+    (e) => e.path.endsWith(`/${candidatePath}`) || e.name === candidatePath
+  );
+  if (suffix) {
+    return {
+      path: suffix.path,
+      range: startLine ? { start: startLine, end: endLine || startLine } : null,
+    };
+  }
+  return null;
+}
+
+function extractMessageParts(content: AgentMessage["content"]): {
+  text: string;
+  images: ImageAttachment[];
+} {
+  if (typeof content === "string") {
+    return { text: content, images: [] };
+  }
+  const texts: string[] = [];
+  const images: ImageAttachment[] = [];
+  for (let i = 0; i < content.length; i++) {
+    const part = content[i];
+    if (part.type === "text" && part.text) {
+      texts.push(part.text);
+    } else if (part.type === "image_url" && part.image_url?.url) {
+      images.push({ name: `image-${i + 1}.png`, data_url: part.image_url.url });
+    }
+  }
+  return { text: texts.join("\n"), images };
+}
 
 interface AgentWorkspaceConsoleProps {
   onSwitchToResearch?: () => void;
+  initialSessionId?: string | null;
+  onInitialSessionConsumed?: () => void;
 }
 
-export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceConsoleProps) {
+export function AgentWorkspaceConsole({
+  onSwitchToResearch,
+  initialSessionId,
+  onInitialSessionConsumed,
+}: AgentWorkspaceConsoleProps) {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [tools, setTools] = useState<ToolMetadata[]>([]);
   const [mcpServers, setMcpServers] = useState<string[]>([]);
@@ -103,6 +178,7 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [filePreview, setFilePreview] = useState<WorkspaceFileContent | null>(null);
   const [filePreviewLoading, setFilePreviewLoading] = useState(false);
+  const [highlightLines, setHighlightLines] = useState<LineRange | null>(null);
 
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const [activeSession, setActiveSession] = useState<AgentSession | null>(null);
@@ -114,11 +190,28 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
   const [subagents, setSubagents] = useState<SubagentActivity[]>([]);
   const [terminalLogs, setTerminalLogs] = useState<TerminalChunk[]>([]);
   const [diffText, setDiffText] = useState("");
+  const [diffFiles, setDiffFiles] = useState<DiffFileEntry[]>([]);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [committing, setCommitting] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [extensionsOpen, setExtensionsOpen] = useState(false);
+  const [learning, setLearning] = useState(false);
+  const [mergingWorktree, setMergingWorktree] = useState(false);
+  const [removingWorktree, setRemovingWorktree] = useState(false);
   const [traces, setTraces] = useState<TracesResponse | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("plan");
 
   const [prompt, setPrompt] = useState("");
+  const [defaultMode, setDefaultMode] = useState<SessionMode>("code");
+  const [defaultApproval, setDefaultApproval] = useState<ApprovalMode>("auto-edit");
+  const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>([]);
+  const [mentionRange, setMentionRange] = useState<{
+    start: number;
+    end: number;
+    query: string;
+  } | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
+
   const [modelTier, setModelTier] = useState<"reasoning" | "fast">("reasoning");
   const [sending, setSending] = useState(false);
   const [approving, setApproving] = useState(false);
@@ -128,6 +221,8 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
 
   const esRef = useRef<EventSource | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const streamTextRef = useRef("");
   const streamThinkRef = useRef("");
 
@@ -162,8 +257,10 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
     try {
       const res = await getAgentDiff(sessionId);
       setDiffText(res.diff || "");
+      setDiffFiles(res.files || []);
     } catch {
       setDiffText("");
+      setDiffFiles([]);
     } finally {
       setDiffLoading(false);
     }
@@ -412,18 +509,24 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
       const toolResultMap = new Map<string, string>();
       for (const m of sess.messages) {
         if (m.role === "tool" && m.tool_call_id) {
-          toolResultMap.set(m.tool_call_id, m.content);
+          toolResultMap.set(m.tool_call_id, extractMessageParts(m.content).text);
         }
       }
       for (let i = 0; i < sess.messages.length; i++) {
         const m = sess.messages[i];
         if (m.role === "system" || m.role === "tool") continue;
+        const { text, images } = extractMessageParts(m.content);
         if (m.role === "user") {
-          const cleaned = m.content.replace(/^<runtime_context[^>]*\/>\n?/, "");
-          rebuilt.push({ kind: "user", id: `u-${i}`, content: cleaned });
+          const cleaned = text.replace(/^<runtime_context[^>]*\/>\n?/, "");
+          rebuilt.push({
+            kind: "user",
+            id: `u-${i}`,
+            content: cleaned,
+            images: images.length > 0 ? images : undefined,
+          });
         } else if (m.role === "assistant") {
-          if (m.content) {
-            rebuilt.push({ kind: "assistant", id: `a-${i}`, content: m.content });
+          if (text) {
+            rebuilt.push({ kind: "assistant", id: `a-${i}`, content: text });
           }
           if (m.tool_calls) {
             for (const tc of m.tool_calls) {
@@ -469,6 +572,16 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
     [connectStream, refreshDiff, syncSession]
   );
 
+  const refreshTools = useCallback(async () => {
+    try {
+      const t = await getMountedTools();
+      setTools(t.tools);
+      setMcpServers(t.mcp_servers);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     const boot = async () => {
       try {
@@ -485,17 +598,177 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
     return () => closeStream();
   }, [closeStream, refreshFiles, refreshSessions]);
 
+  // Auto-open a thread handed off from Deep Research ("Apply to Workspace")
+  useEffect(() => {
+    if (!initialSessionId) return;
+    void hydrateSession(initialSessionId).then(() => {
+      onInitialSessionConsumed?.();
+    });
+  }, [hydrateSession, initialSessionId, onInitialSessionConsumed]);
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [timeline, streamingText, streamingReasoning, pendingApprovals]);
 
-  const handleNewSession = async (): Promise<string | null> => {
+  // Open file in Code Inspector with optional line range highlight
+  const handleSelectFile = useCallback(
+    async (path: string, range: LineRange | null = null) => {
+      setSelectedFilePath(path);
+      setHighlightLines(range);
+      setInspectorTab("preview");
+      // Avoid redundant refetch when jumping to another line in the already-open file
+      if (filePreview?.path === path) {
+        return;
+      }
+      setFilePreviewLoading(true);
+      try {
+        const data = await readWorkspaceFile(path);
+        setFilePreview(data);
+      } catch (err) {
+        setFilePreview({
+          path,
+          size_bytes: 0,
+          truncated: false,
+          content: err instanceof Error ? err.message : "Unable to read file",
+        });
+      } finally {
+        setFilePreviewLoading(false);
+      }
+    },
+    [filePreview?.path]
+  );
+
+  // Markdown renderer with table wrapper + clickable file:line jump links
+  const markdownComponents = useMemo(
+    () => ({
+      table: ({ children, ...props }: React.TableHTMLAttributes<HTMLTableElement>) => (
+        <div className="markdown-table-wrap">
+          <table {...props}>{children}</table>
+        </div>
+      ),
+      code: ({
+        className,
+        children,
+        ...props
+      }: React.HTMLAttributes<HTMLElement>) => {
+        const isBlock = Boolean(className && className.includes("language-"));
+        const raw = String(children ?? "").trim();
+        if (!isBlock && raw && !raw.includes("\n") && !raw.includes(" ")) {
+          const resolved = resolveWorkspaceRef(raw, files);
+          if (resolved) {
+            return (
+              <button
+                type="button"
+                onClick={() => void handleSelectFile(resolved.path, resolved.range)}
+                title={`Jump to ${resolved.path}${
+                  resolved.range ? `:${resolved.range.start}` : ""
+                }`}
+                className="inline rounded-[3px] border border-[#3a3328] bg-[#1a1712] px-1.5 py-0.5 font-mono-code text-[0.82em] text-[#c4a97d] underline decoration-[#c4a97d]/40 underline-offset-2 transition hover:border-[#c4a97d] hover:bg-[#231e16] hover:text-[#f5f3ee] cursor-pointer"
+              >
+                {children}
+              </button>
+            );
+          }
+        }
+        return (
+          <code className={className} {...props}>
+            {children}
+          </code>
+        );
+      },
+    }),
+    [files, handleSelectFile]
+  );
+
+  // @file Autocomplete matches
+  const mentionMatches = useMemo(() => {
+    if (!mentionRange) return [];
+    const q = mentionRange.query.toLowerCase();
+    const list = files.filter((f) => {
+      if (!q) return true;
+      return f.path.toLowerCase().includes(q) || f.name.toLowerCase().includes(q);
+    });
+    // Prefer filename matches & files over folders
+    list.sort((a, b) => {
+      const aName = a.name.toLowerCase().startsWith(q) ? 0 : 1;
+      const bName = b.name.toLowerCase().startsWith(q) ? 0 : 1;
+      if (aName !== bName) return aName - bName;
+      if (a.is_dir !== b.is_dir) return a.is_dir ? 1 : -1;
+      return a.path.length - b.path.length;
+    });
+    return list.slice(0, 10);
+  }, [files, mentionRange]);
+
+  const updateMentionFromCursor = (value: string, cursorPos: number) => {
+    const before = value.slice(0, cursorPos);
+    const match = /(?:^|\s)@([A-Za-z0-9_./-]*)$/.exec(before);
+    if (match) {
+      const query = match[1];
+      const atStart = cursorPos - query.length - 1;
+      setMentionRange({ start: atStart, end: cursorPos, query });
+      setMentionIdx(0);
+    } else {
+      setMentionRange(null);
+    }
+  };
+
+  const applyMention = (entry: WorkspaceEntry) => {
+    if (!mentionRange) return;
+    const token = `@${entry.path}${entry.is_dir ? "/" : ""} `;
+    const next = prompt.slice(0, mentionRange.start) + token + prompt.slice(mentionRange.end);
+    const nextCursor = mentionRange.start + token.length;
+    setPrompt(next);
+    setMentionRange(null);
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  };
+
+  // Image paste & file upload handlers
+  const ingestImageFiles = useCallback((fileList: FileList | File[]) => {
+    const arr = Array.from(fileList).filter((f) => f.type.startsWith("image/"));
+    if (arr.length === 0) return;
+    for (const file of arr) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === "string" ? reader.result : "";
+        if (!result.startsWith("data:image/")) return;
+        setAttachedImages((prev) => {
+          if (prev.length >= 6) return prev;
+          return [...prev, { name: file.name || `paste-${Date.now()}.png`, data_url: result }];
+        });
+      };
+      reader.readAsDataURL(file);
+    }
+  }, []);
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const imageFiles: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type.startsWith("image/")) {
+        const f = items[i].getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      ingestImageFiles(imageFiles);
+    }
+  };
+
+  const handleNewSession = async (isolatedWorktree = false): Promise<string | null> => {
     setErrorBanner(null);
     try {
       const created = await createAgentSession({
-        title: "New Session",
-        mode: activeSession?.mode || "code",
-        approval_mode: activeSession?.approval_mode || "auto-edit",
+        title: isolatedWorktree ? "Worktree Thread" : "New Session",
+        mode: activeSession?.mode || defaultMode,
+        approval_mode: activeSession?.approval_mode || defaultApproval,
+        isolated_worktree: isolatedWorktree,
       });
       await refreshSessions();
       await hydrateSession(created.session_id);
@@ -506,10 +779,71 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
     }
   };
 
+  const handleMergeWorktree = async () => {
+    if (!activeSession?.worktree_branch) return;
+    setMergingWorktree(true);
+    setErrorBanner(null);
+    try {
+      const res = await mergeSessionWorktree(activeSession.session_id);
+      setTimeline((prev) => [
+        ...prev,
+        { kind: "system", id: `wt-merge-${Date.now()}`, content: res.message },
+      ]);
+      await refreshFiles();
+      await refreshDiff(activeSession.session_id);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to merge worktree");
+    } finally {
+      setMergingWorktree(false);
+    }
+  };
+
+  const handleDiscardWorktree = async () => {
+    if (!activeSession?.worktree_branch) return;
+    setRemovingWorktree(true);
+    setErrorBanner(null);
+    try {
+      const res = await deleteSessionWorktree(activeSession.session_id);
+      setTimeline((prev) => [
+        ...prev,
+        { kind: "system", id: `wt-del-${Date.now()}`, content: res.message },
+      ]);
+      await syncSession(activeSession.session_id);
+      await refreshSessions();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to remove worktree");
+    } finally {
+      setRemovingWorktree(false);
+    }
+  };
+
+  const handleLearn = async () => {
+    if (!activeSession) return;
+    setLearning(true);
+    setErrorBanner(null);
+    try {
+      const res = await learnFromSession(activeSession.session_id, "skill");
+      setTimeline((prev) => [
+        ...prev,
+        {
+          kind: "system",
+          id: `learn-${Date.now()}`,
+          content: `Learned new skill '${res.name}' → ${res.path}`,
+        },
+      ]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to distill skill");
+    } finally {
+      setLearning(false);
+    }
+  };
+
   const handleSend = async (textOverride?: string) => {
     const content = (textOverride ?? prompt).trim();
-    if (!content) return;
+    const imagesToSend = textOverride ? [] : [...attachedImages];
+    if (!content && imagesToSend.length === 0) return;
     setErrorBanner(null);
+    setMentionRange(null);
 
     if (content === "/undo" && activeSession) {
       setPrompt("");
@@ -527,9 +861,15 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
       await refreshDiff(activeSession.session_id);
       return;
     }
+    if (content === "/learn" && activeSession) {
+      setPrompt("");
+      await handleLearn();
+      return;
+    }
 
     setSending(true);
     setPrompt("");
+    setAttachedImages([]);
     try {
       let sid = activeSession?.session_id || null;
       if (!sid) {
@@ -544,9 +884,10 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
           kind: "user",
           id: `user-${Date.now()}`,
           content: isSteering ? `[Steering] ${content}` : content,
+          images: imagesToSend.length > 0 ? imagesToSend : undefined,
         },
       ]);
-      await sendAgentMessage(sid, content, modelTier);
+      await sendAgentMessage(sid, content, modelTier, imagesToSend);
       await syncSession(sid);
       await refreshSessions();
     } catch (err) {
@@ -599,6 +940,70 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
     }
   };
 
+  const handleUndoFile = async (path: string) => {
+    if (!activeSession) return;
+    try {
+      const res = await undoAgentFile(activeSession.session_id, path);
+      setTimeline((prev) => [
+        ...prev,
+        { kind: "system", id: `undo-file-${Date.now()}`, content: res.message },
+      ]);
+      await refreshDiff(activeSession.session_id);
+      await refreshFiles();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : `Failed to discard ${path}`);
+    }
+  };
+
+  const handleCommit = async (message: string) => {
+    if (!activeSession) return;
+    setCommitting(true);
+    try {
+      const res = await commitAgentWorkspace(activeSession.session_id, message);
+      setTimeline((prev) => [
+        ...prev,
+        {
+          kind: "system",
+          id: `commit-${Date.now()}`,
+          content: `Committed ${res.commit_sha}: ${res.message}`,
+        },
+      ]);
+      await syncSession(activeSession.session_id);
+      await refreshDiff(activeSession.session_id);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Commit failed");
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  const handleApproveAndExecutePlan = async () => {
+    if (!activeSession) return;
+    try {
+      const updated = await patchAgentSession(activeSession.session_id, { mode: "code" });
+      setActiveSession(updated);
+      await refreshSessions();
+      await handleSend(
+        "The plan above is approved. Switch to implementation and execute it step by step, then verify with tests."
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to start plan execution");
+    }
+  };
+
+  const handleSettingsSaved = (saved: RuntimeSettings) => {
+    setHealth((prev) =>
+      prev
+        ? {
+            ...prev,
+            provider: saved.llm_provider,
+            fast_model: saved.fast_model,
+            reasoning_model: saved.reasoning_model,
+          }
+        : prev
+    );
+  };
+
   const handleCompact = async () => {
     if (!activeSession) return;
     setCompacting(true);
@@ -620,6 +1025,7 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
   };
 
   const handleUpdateMode = async (mode: SessionMode) => {
+    setDefaultMode(mode);
     if (!activeSession) return;
     const updated = await patchAgentSession(activeSession.session_id, { mode });
     setActiveSession(updated);
@@ -627,29 +1033,11 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
   };
 
   const handleUpdateApproval = async (approval_mode: ApprovalMode) => {
+    setDefaultApproval(approval_mode);
     if (!activeSession) return;
     const updated = await patchAgentSession(activeSession.session_id, { approval_mode });
     setActiveSession(updated);
     await refreshSessions();
-  };
-
-  const handleSelectFile = async (path: string) => {
-    setSelectedFilePath(path);
-    setInspectorTab("preview");
-    setFilePreviewLoading(true);
-    try {
-      const data = await readWorkspaceFile(path);
-      setFilePreview(data);
-    } catch (err) {
-      setFilePreview({
-        path,
-        size_bytes: 0,
-        truncated: false,
-        content: err instanceof Error ? err.message : "Unable to read file",
-      });
-    } finally {
-      setFilePreviewLoading(false);
-    }
   };
 
   const isRunning =
@@ -664,7 +1052,6 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
       {/* Architectural 44px Top Bar (Givenchy Couture × Codex) */}
       <header className="flex h-11 shrink-0 items-center justify-between gap-4 border-b border-[#1f1e1c] bg-[#0a0a0a] px-4">
         <div className="flex items-center gap-5 min-w-0">
-          {/* Couture geometric 4-quadrant emblem + wide-tracked wordmark */}
           <div className="flex items-center gap-2.5 shrink-0">
             <span className="grid grid-cols-2 gap-[2px] h-3.5 w-3.5" aria-hidden="true">
               <span className="border border-[#f5f3ee]/85" />
@@ -679,7 +1066,6 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
 
           <span className="h-3.5 w-[1px] bg-[#242320]" />
 
-          {/* Minimal surface navigation */}
           <nav className="flex items-center gap-4 text-[11px] uppercase tracking-[0.12em]">
             <span className="relative py-3 font-medium text-[#f5f3ee]">
               Workspace
@@ -707,63 +1093,37 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
           )}
         </div>
 
-        {/* Right Utility Controls */}
+        {/* Right Utility Controls (Minimal Top Bar) */}
         <div className="flex items-center gap-2">
           {activeSession && (
-            <>
-              <select
-                value={activeSession.mode}
-                onChange={(e) => void handleUpdateMode(e.target.value as SessionMode)}
-                className="rounded-[4px] border border-[#242320] bg-[#111110] px-2 py-1 text-[11px] text-[#ccc8bf] outline-none hover:border-[#383530] focus:border-[#c4a97d]/60"
-                title="Agent Mode"
-              >
-                <option value="code">Code</option>
-                <option value="plan">Plan (Read-only)</option>
-                <option value="research">Research</option>
-              </select>
-
-              <select
-                value={activeSession.approval_mode}
-                onChange={(e) => void handleUpdateApproval(e.target.value as ApprovalMode)}
-                className="rounded-[4px] border border-[#242320] bg-[#111110] px-2 py-1 text-[11px] text-[#ccc8bf] outline-none hover:border-[#383530] focus:border-[#c4a97d]/60"
-                title="Approval Policy"
-              >
-                <option value="suggest">Suggest</option>
-                <option value="auto-edit">Auto-Edit</option>
-                <option value="full-auto">Full-Auto</option>
-              </select>
-
-              <button
-                type="button"
-                onClick={() => void handleCompact()}
-                disabled={compacting}
-                className="hidden sm:inline-flex items-center gap-1 rounded-[4px] border border-[#242320] bg-[#111110] px-2 py-1 text-[11px] text-[#9f9a91] transition hover:border-[#383530] hover:text-[#f5f3ee] disabled:opacity-40"
-                title="Compact conversation context"
-              >
-                <Minimize2 className="h-3 w-3" />
-                Compact
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void handleUndo()}
-                disabled={undoing || !activeSession.active_checkpoint_id}
-                className="hidden sm:inline-flex items-center gap-1 rounded-[4px] border border-[#242320] bg-[#111110] px-2 py-1 text-[11px] text-[#9f9a91] transition hover:border-[#a61c28]/60 hover:text-[#d45b66] disabled:opacity-35"
-                title="Revert workspace to checkpoint"
-              >
-                <RotateCcw className="h-3 w-3" />
-                Revert
-              </button>
-
-              <div className="hidden lg:flex items-center gap-2 pl-2 font-mono-code text-[11px] text-[#7a7670]">
-                <span>{activeSession.total_tokens.toLocaleString()} tok</span>
-                <span className="text-[#2c2a26]">·</span>
-                <span className="text-[#c4a97d]">
-                  ${activeSession.estimated_cost_usd.toFixed(4)}
-                </span>
-              </div>
-            </>
+            <div className="hidden md:flex items-center gap-2 pr-1 font-mono-code text-[11px] text-[#7a7670]">
+              <span>{activeSession.total_tokens.toLocaleString()} tok</span>
+              <span className="text-[#2c2a26]">·</span>
+              <span className="text-[#c4a97d]">
+                ${activeSession.estimated_cost_usd.toFixed(4)}
+              </span>
+            </div>
           )}
+
+          <button
+            type="button"
+            onClick={() => setExtensionsOpen(true)}
+            className="inline-flex items-center gap-1 rounded-[4px] border border-[#242320] bg-[#111110] px-2 py-1 text-[11px] text-[#9f9a91] transition hover:border-[#c4a97d]/60 hover:text-[#f5f3ee]"
+            title="PRISM.md Memory, Skills & Live MCP Servers"
+          >
+            <Puzzle className="h-3 w-3" />
+            <span className="hidden sm:inline">Extensions</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="inline-flex items-center gap-1 rounded-[4px] border border-[#242320] bg-[#111110] px-2 py-1 text-[11px] text-[#9f9a91] transition hover:border-[#c4a97d]/60 hover:text-[#f5f3ee]"
+            title="Model & API Settings"
+          >
+            <SettingsIcon className="h-3 w-3" />
+            <span className="hidden sm:inline">Settings</span>
+          </button>
         </div>
       </header>
 
@@ -775,14 +1135,49 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
           workspaceName={workspaceName}
           files={files}
           selectedFilePath={selectedFilePath}
-          onNewSession={() => void handleNewSession()}
+          onNewSession={() => void handleNewSession(false)}
+          onNewWorktreeSession={() => void handleNewSession(true)}
           onSelectSession={(sid) => void hydrateSession(sid)}
-          onSelectFile={(path) => void handleSelectFile(path)}
+          onSelectFile={(path) => void handleSelectFile(path, null)}
           onRefreshFiles={() => void refreshFiles()}
         />
 
         {/* Center Pane: Codex Editorial Thread Canvas */}
         <main className="flex flex-1 flex-col min-w-0 bg-[#0a0a0a]">
+          {/* Isolated Git Worktree Banner */}
+          {activeSession?.worktree_branch && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#2b2720] bg-[#12110e] px-5 py-2 text-xs">
+              <div className="flex items-center gap-2 font-mono-code text-[11px]">
+                <GitBranch className="h-3.5 w-3.5 text-[#c4a97d]" />
+                <span className="text-[#c4a97d]">Isolated Worktree</span>
+                <span className="text-[#e6e2da]">{activeSession.worktree_branch}</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={mergingWorktree}
+                  onClick={() => void handleMergeWorktree()}
+                  className="inline-flex items-center gap-1 rounded-[4px] bg-[#f5f3ee] px-2.5 py-1 text-[11px] font-medium text-[#0a0a0a] transition hover:bg-[#e5e1d8] disabled:opacity-40"
+                >
+                  {mergingWorktree ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <GitMerge className="h-3 w-3" />
+                  )}
+                  Merge to Main
+                </button>
+                <button
+                  type="button"
+                  disabled={removingWorktree}
+                  onClick={() => void handleDiscardWorktree()}
+                  className="inline-flex items-center gap-1 rounded-[4px] border border-[#a61c28]/45 bg-[#a61c28]/10 px-2 py-1 text-[11px] text-[#d45b66] transition hover:bg-[#a61c28]/20 disabled:opacity-40"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Discard
+                </button>
+              </div>
+            </div>
+          )}
           {errorBanner && (
             <div className="mx-auto mt-3 flex w-full max-w-3xl items-center justify-between rounded-[5px] border border-[#a61c28]/50 bg-[#1a0d0f] px-3.5 py-2 text-xs text-[#e5a2a8]">
               <span>{errorBanner}</span>
@@ -808,8 +1203,9 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
                     What shall we build today?
                   </h1>
                   <p className="text-sm text-[#858078] leading-relaxed">
-                    Autonomous repository editing, sandboxed execution, and verifiable Git
-                    checkpoints in a single quiet workspace.
+                    Type <code className="rounded bg-[#171614] px-1.5 py-0.5 font-mono-code text-xs text-[#c4a97d]">@</code> to reference files, paste screenshots with{" "}
+                    <code className="rounded bg-[#171614] px-1.5 py-0.5 font-mono-code text-xs text-[#ccc8bf]">⌘V</code>, or click any{" "}
+                    <code className="rounded bg-[#171614] px-1.5 py-0.5 font-mono-code text-xs text-[#c4a97d]">file:line</code> citation to inspect source directly.
                   </p>
                 </div>
 
@@ -831,12 +1227,30 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
               <div className="mx-auto max-w-3xl space-y-5">
                 {timeline.map((item) => {
                   if (item.kind === "user") {
+                    if (item.content.startsWith("<research_handoff")) {
+                      return <ResearchHandoffCard key={item.id} content={item.content} />;
+                    }
                     return (
                       <div
                         key={item.id}
-                        className="rounded-[6px] border border-[#242320] bg-[#141312] px-4 py-3 text-sm text-[#f5f3ee] whitespace-pre-wrap leading-relaxed"
+                        className="rounded-[6px] border border-[#242320] bg-[#141312] px-4 py-3 text-sm text-[#f5f3ee] space-y-2.5"
                       >
-                        {item.content}
+                        {item.images && item.images.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {item.images.map((img, i) => (
+                              /* eslint-disable-next-line @next/next/no-img-element */
+                              <img
+                                key={i}
+                                src={img.data_url}
+                                alt={img.name}
+                                className="h-20 max-w-[180px] rounded-[4px] border border-[#2c2a26] object-cover"
+                              />
+                            ))}
+                          </div>
+                        )}
+                        {item.content && (
+                          <div className="whitespace-pre-wrap leading-relaxed">{item.content}</div>
+                        )}
                       </div>
                     );
                   }
@@ -857,6 +1271,7 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
                       <ToolRowView
                         key={item.id}
                         card={item}
+                        onOpenFile={(p) => void handleSelectFile(p, null)}
                         onViewDiff={() => {
                           if (item.diff) setDiffText(item.diff);
                           setInspectorTab("diff");
@@ -871,7 +1286,7 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
                         <div className="markdown-body">
                           <ReactMarkdown
                             remarkPlugins={[remarkGfm]}
-                            components={MARKDOWN_COMPONENTS}
+                            components={markdownComponents}
                           >
                             {item.content}
                           </ReactMarkdown>
@@ -889,7 +1304,7 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
                       <div className="markdown-body">
                         <ReactMarkdown
                           remarkPlugins={[remarkGfm]}
-                          components={MARKDOWN_COMPONENTS}
+                          components={markdownComponents}
                         >
                           {streamingText}
                         </ReactMarkdown>
@@ -911,6 +1326,30 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
                   />
                 ))}
 
+                {/* Plan Mode Spec-as-Contract: Approve & Execute CTA */}
+                {activeSession?.mode === "plan" &&
+                  !isRunning &&
+                  timeline.some((t) => t.kind === "assistant") && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-[#332e26] border-l-2 border-l-[#c4a97d] bg-[#131210] px-4 py-3">
+                      <div className="space-y-0.5">
+                        <div className="font-mono-code text-[10px] uppercase tracking-[0.16em] text-[#c4a97d]">
+                          Plan Mode · Ready to Execute
+                        </div>
+                        <div className="text-xs text-[#ccc8bf]">
+                          Approve this plan to switch to Code mode and implement changes.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleApproveAndExecutePlan()}
+                        className="inline-flex items-center gap-1.5 rounded-[5px] bg-[#f5f3ee] px-3.5 py-1.5 text-xs font-medium text-[#0a0a0a] transition hover:bg-[#e5e1d8]"
+                      >
+                        <Play className="h-3 w-3 fill-current" />
+                        Approve & Execute
+                      </button>
+                    </div>
+                  )}
+
                 {isRunning && !streamingText && pendingApprovals.length === 0 && (
                   <div className="flex items-center gap-2 font-mono-code text-[11px] text-[#7a7670]">
                     <Loader2 className="h-3 w-3 animate-spin text-[#c4a97d]" />
@@ -922,15 +1361,124 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
             <div ref={bottomRef} />
           </div>
 
-          {/* Floating Matte Obsidian Codex Composer */}
+          {/* Floating Matte Obsidian Codex Composer with @file Popover & Image Paste */}
           <div className="border-t border-[#1b1a18] bg-[#0a0a0a] px-6 py-3.5">
-            <div className="mx-auto max-w-3xl">
+            <div className="relative mx-auto max-w-3xl">
+              {/* @file Autocomplete Popover */}
+              {mentionRange && mentionMatches.length > 0 && (
+                <div className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-[6px] border border-[#2e2c28] bg-[#121211] shadow-2xl">
+                  <div className="flex items-center justify-between border-b border-[#1f1e1c] px-3 py-1.5 font-mono-code text-[10px] uppercase tracking-[0.12em] text-[#7a7670]">
+                    <span>Reference File (@{mentionRange.query})</span>
+                    <span>↑↓ navigate · ↵ select · esc</span>
+                  </div>
+                  <div className="max-h-52 overflow-y-auto py-1">
+                    {mentionMatches.map((entry, idx) => {
+                      const active = idx === mentionIdx;
+                      return (
+                        <button
+                          key={entry.path}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            applyMention(entry);
+                          }}
+                          className={`flex w-full items-center gap-2 px-3 py-1.5 text-left font-mono-code text-xs transition ${
+                            active
+                              ? "bg-[#1d1c19] text-[#f5f3ee]"
+                              : "text-[#aba69d] hover:bg-[#171614]"
+                          }`}
+                        >
+                          {entry.is_dir ? (
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-[#7a7670]" />
+                          ) : (
+                            <FileText
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                active ? "text-[#c4a97d]" : "text-[#59554f]"
+                              }`}
+                            />
+                          )}
+                          <span className="truncate">{entry.path}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div className="rounded-[8px] border border-[#282623] bg-[#121211] transition focus-within:border-[#49443c]">
+                {/* Attached Image Thumbnails */}
+                {attachedImages.length > 0 && (
+                  <div className="flex flex-wrap gap-2 border-b border-[#1d1c1a] px-3 pt-2.5 pb-2">
+                    {attachedImages.map((img, idx) => (
+                      <div
+                        key={idx}
+                        className="group relative flex items-center gap-2 rounded-[5px] border border-[#2b2926] bg-[#181715] p-1 pr-2"
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={img.data_url}
+                          alt={img.name}
+                          className="h-9 w-9 rounded-[3px] object-cover"
+                        />
+                        <span className="max-w-[110px] truncate font-mono-code text-[10px] text-[#ccc8bf]">
+                          {img.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAttachedImages((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="rounded p-0.5 text-[#7a7670] hover:bg-[#2a2824] hover:text-[#f5f3ee]"
+                          title="Remove image"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 <textarea
+                  ref={textareaRef}
                   rows={2}
                   value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setPrompt(v);
+                    updateMentionFromCursor(v, e.target.selectionStart ?? v.length);
+                  }}
+                  onClick={(e) =>
+                    updateMentionFromCursor(
+                      prompt,
+                      (e.target as HTMLTextAreaElement).selectionStart ?? prompt.length
+                    )
+                  }
+                  onPaste={handlePaste}
                   onKeyDown={(e) => {
+                    if (mentionRange && mentionMatches.length > 0) {
+                      if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        setMentionIdx((i) => (i + 1) % mentionMatches.length);
+                        return;
+                      }
+                      if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        setMentionIdx(
+                          (i) => (i - 1 + mentionMatches.length) % mentionMatches.length
+                        );
+                        return;
+                      }
+                      if (e.key === "Enter" || e.key === "Tab") {
+                        e.preventDefault();
+                        applyMention(mentionMatches[mentionIdx] || mentionMatches[0]);
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        setMentionRange(null);
+                        return;
+                      }
+                    }
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
                       void handleSend();
@@ -939,31 +1487,111 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
                   placeholder={
                     isRunning
                       ? "Agent running — type to steer next step..."
-                      : "Ask Prism to inspect, edit, or run tests... (/diff, /undo, /compact)"
+                      : "Ask Prism... Type @ for files, ⌘V to paste images, or /diff /undo /compact"
                   }
                   className="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-sm text-[#f5f3ee] outline-none placeholder:text-[#59554f]"
                 />
 
-                <div className="flex items-center justify-between border-t border-[#1d1c1a] px-3 py-2">
-                  <div className="flex items-center gap-3 font-mono-code text-[11px] text-[#7a7670]">
+                <div className="flex items-center justify-between gap-1.5 border-t border-[#1d1c1a] px-2.5 py-1.5">
+                  <div className="flex flex-wrap items-center gap-1 font-mono-code text-[11px] text-[#7a7670] min-w-0">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files) ingestImageFiles(e.target.files);
+                        e.target.value = "";
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center justify-center rounded-[4px] border border-[#262421] bg-[#171614] p-1 text-[#9f9a91] transition hover:border-[#c4a97d]/50 hover:text-[#f5f3ee]"
+                      title="Attach image (or paste with ⌘V)"
+                    >
+                      <ImagePlus className="h-3.5 w-3.5" />
+                    </button>
+
                     <button
                       type="button"
                       onClick={() =>
                         setModelTier((t) => (t === "reasoning" ? "fast" : "reasoning"))
                       }
-                      className="rounded-[4px] border border-[#262421] bg-[#171614] px-2 py-0.5 text-[#ccc8bf] transition hover:border-[#c4a97d]/50 hover:text-[#f5f3ee]"
+                      className="rounded-[4px] border border-[#262421] bg-[#171614] px-1.5 py-0.5 text-[#ccc8bf] transition hover:border-[#c4a97d]/50 hover:text-[#f5f3ee]"
+                      title="Toggle reasoning / fast model tier"
                     >
                       {activeModelName}
                     </button>
+
+                    <select
+                      value={activeSession?.mode || defaultMode}
+                      onChange={(e) => void handleUpdateMode(e.target.value as SessionMode)}
+                      className="rounded-[4px] border border-[#262421] bg-[#171614] px-1 py-0.5 text-[11px] text-[#ccc8bf] outline-none hover:border-[#383530] focus:border-[#c4a97d]/60"
+                      title="Agent Mode"
+                    >
+                      <option value="code">Code</option>
+                      <option value="plan">Plan</option>
+                      <option value="research">Research</option>
+                    </select>
+
+                    <select
+                      value={activeSession?.approval_mode || defaultApproval}
+                      onChange={(e) =>
+                        void handleUpdateApproval(e.target.value as ApprovalMode)
+                      }
+                      className="rounded-[4px] border border-[#262421] bg-[#171614] px-1 py-0.5 text-[11px] text-[#ccc8bf] outline-none hover:border-[#383530] focus:border-[#c4a97d]/60"
+                      title="Approval Policy"
+                    >
+                      <option value="suggest">Suggest</option>
+                      <option value="auto-edit">Auto-Edit</option>
+                      <option value="full-auto">Full-Auto</option>
+                    </select>
+
                     {activeSession && (
-                      <span className="hidden sm:inline text-[10px] text-[#59554f]">
-                        {activeSession.session_id} · cache{" "}
-                        {activeSession.cached_tokens.toLocaleString()}
-                      </span>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleCompact()}
+                          disabled={compacting}
+                          className="inline-flex items-center gap-1 rounded-[4px] border border-[#262421] bg-[#171614] px-1.5 py-0.5 text-[#9f9a91] transition hover:border-[#383530] hover:text-[#f5f3ee] disabled:opacity-40"
+                          title="Compact conversation context"
+                        >
+                          <Minimize2 className="h-3 w-3" />
+                          <span>Compact</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleUndo()}
+                          disabled={undoing || !activeSession.active_checkpoint_id}
+                          className="inline-flex items-center gap-1 rounded-[4px] border border-[#262421] bg-[#171614] px-1.5 py-0.5 text-[#9f9a91] transition hover:border-[#a61c28]/60 hover:text-[#d45b66] disabled:opacity-35"
+                          title="Revert workspace to checkpoint"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>Revert</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleLearn()}
+                          disabled={learning || timeline.length === 0}
+                          className="inline-flex items-center gap-1 rounded-[4px] border border-[#262421] bg-[#171614] px-1.5 py-0.5 text-[#9f9a91] transition hover:border-[#c4a97d]/60 hover:text-[#c4a97d] disabled:opacity-35"
+                          title="Distill reusable workflow from this thread into .prism/skills (/learn)"
+                        >
+                          {learning ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <BookOpen className="h-3 w-3" />
+                          )}
+                          <span>Learn</span>
+                        </button>
+                      </>
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {isRunning && (
                       <button
                         type="button"
@@ -978,7 +1606,7 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
 
                     <button
                       type="button"
-                      disabled={sending || !prompt.trim()}
+                      disabled={sending || (!prompt.trim() && attachedImages.length === 0)}
                       onClick={() => void handleSend()}
                       className="inline-flex h-7 items-center gap-1 rounded-[5px] bg-[#f5f3ee] px-3 text-[11px] font-medium text-[#0a0a0a] transition hover:bg-[#e5e1d8] disabled:bg-[#242320] disabled:text-[#59554f]"
                     >
@@ -1001,18 +1629,66 @@ export function AgentWorkspaceConsole({ onSwitchToResearch }: AgentWorkspaceCons
           tools={tools}
           mcpServers={mcpServers}
           diffText={diffText}
+          diffFiles={diffFiles}
           checkpointId={activeSession?.active_checkpoint_id}
           diffLoading={diffLoading}
           undoing={undoing}
+          committing={committing}
           onRefreshDiff={() => activeSession && void refreshDiff(activeSession.session_id)}
           onUndo={() => void handleUndo()}
+          onUndoFile={(path) => void handleUndoFile(path)}
+          onOpenFile={(path) => void handleSelectFile(path, null)}
+          onCommit={(msg) => handleCommit(msg)}
           terminalLogs={terminalLogs}
           onClearTerminal={() => setTerminalLogs([])}
           filePreview={filePreview}
           filePreviewLoading={filePreviewLoading}
+          highlightLines={highlightLines}
           traces={traces}
         />
       </div>
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onSaved={handleSettingsSaved}
+      />
+
+      <ExtensionsModal
+        open={extensionsOpen}
+        onClose={() => setExtensionsOpen(false)}
+        onToolsChanged={() => void refreshTools()}
+      />
+    </div>
+  );
+}
+
+function ResearchHandoffCard({ content }: { content: string }) {
+  const [open, setOpen] = useState(false);
+  const topicMatch = /topic="([^"]+)"/.exec(content);
+  const topic = topicMatch ? topicMatch[1] : "Deep Research Brief";
+  return (
+    <div className="rounded-[6px] border border-[#332e26] border-l-2 border-l-[#c4a97d] bg-[#131210] p-3.5 text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 text-left"
+      >
+        <div className="space-y-0.5">
+          <div className="font-mono-code text-[10px] uppercase tracking-[0.16em] text-[#c4a97d]">
+            Grounded Research Brief Attached
+          </div>
+          <div className="font-medium text-[#f5f3ee]">{topic}</div>
+        </div>
+        <span className="font-mono-code text-[10px] text-[#7a7670]">
+          {open ? "Hide" : "Inspect"}
+        </span>
+      </button>
+      {open && (
+        <pre className="mt-3 max-h-64 overflow-auto whitespace-pre-wrap border-t border-[#22211f] pt-2.5 font-mono-code text-[11px] text-[#aba69d]">
+          {content}
+        </pre>
+      )}
     </div>
   );
 }
@@ -1051,13 +1727,16 @@ function formatToolSummary(tool: string, args: Record<string, unknown>): string 
 
 function ToolRowView({
   card,
+  onOpenFile,
   onViewDiff,
 }: {
   card: ToolTimelineCard;
+  onOpenFile: (path: string) => void;
   onViewDiff: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const summary = formatToolSummary(card.tool, card.arguments);
+  const filePathArg = typeof card.arguments.path === "string" ? card.arguments.path : null;
 
   return (
     <div className="rounded-[5px] border border-[#1d1c1a] bg-[#0e0e0d] text-xs">
@@ -1080,6 +1759,15 @@ function ToolRowView({
           )}
         </button>
 
+        {filePathArg && (
+          <button
+            type="button"
+            onClick={() => onOpenFile(filePathArg)}
+            className="rounded-[3px] border border-[#262421] bg-[#141312] px-1.5 py-0.5 font-mono-code text-[10px] text-[#aba69d] transition hover:border-[#c4a97d]/50 hover:text-[#f5f3ee] shrink-0"
+          >
+            Open
+          </button>
+        )}
         {card.diff && (
           <button
             type="button"
