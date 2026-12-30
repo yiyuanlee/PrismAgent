@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { AtSign, Check, Circle, Loader2, Trash2, X } from "lucide-react";
+import { AtSign, Check, Circle, Loader2, RefreshCw, RotateCcw, Trash2, X } from "lucide-react";
 import type {
+  CheckpointRecord,
   DiffFileEntry,
   PlanStep,
   SubagentActivity,
@@ -15,7 +16,7 @@ import { TracePanel } from "../TracePanel";
 import { DiffViewer } from "./DiffViewer";
 import { highlightCodeLine } from "./syntaxHighlight";
 
-export type InspectorTab = "plan" | "diff" | "terminal" | "preview" | "traces";
+export type InspectorTab = "plan" | "diff" | "terminal" | "preview" | "history" | "traces";
 
 export interface LineRange {
   start: number;
@@ -50,6 +51,10 @@ interface InspectorPaneProps {
   filePreviewLoading: boolean;
   highlightLines?: LineRange | null;
   onCiteLines?: (path: string, range: LineRange) => void;
+  checkpoints?: CheckpointRecord[];
+  checkpointsLoading?: boolean;
+  onRefreshCheckpoints?: () => void;
+  onRestoreCheckpoint?: (checkpointId: string) => void;
   traces: TracesResponse | null;
 }
 
@@ -81,6 +86,10 @@ export function InspectorPane({
   filePreviewLoading,
   highlightLines,
   onCiteLines,
+  checkpoints = [],
+  checkpointsLoading = false,
+  onRefreshCheckpoints,
+  onRestoreCheckpoint,
   traces,
 }: InspectorPaneProps) {
   const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -115,8 +124,9 @@ export function InspectorPane({
   const tabs: { id: InspectorTab; label: string; count?: number }[] = [
     { id: "plan", label: "Plan", count: planSteps.length || undefined },
     { id: "diff", label: "Diff" },
-    { id: "terminal", label: "Terminal", count: terminalLogs.length || undefined },
+    { id: "terminal", label: "Term", count: terminalLogs.length || undefined },
     { id: "preview", label: "Code" },
+    { id: "history", label: "History", count: checkpoints.length || undefined },
     { id: "traces", label: "Traces" },
   ];
 
@@ -369,6 +379,111 @@ export function InspectorPane({
                     );
                   })}
                 </pre>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === "history" && (
+          <div className="flex h-full flex-col">
+            <div className="flex items-center justify-between border-b border-[#1f1e1c] px-3.5 py-2 text-xs">
+              <span className="font-mono-code text-[11px] text-[#7a7670]">
+                Checkpoint Timeline
+              </span>
+              {onRefreshCheckpoints && (
+                <button
+                  type="button"
+                  onClick={onRefreshCheckpoints}
+                  disabled={checkpointsLoading}
+                  className="inline-flex items-center gap-1 rounded-[4px] border border-[#262421] bg-[#141312] px-2 py-1 text-[11px] text-[#858078] transition hover:text-[#f5f3ee] disabled:opacity-40"
+                >
+                  <RefreshCw className={`h-3 w-3 ${checkpointsLoading ? "animate-spin" : ""}`} />
+                  Refresh
+                </button>
+              )}
+            </div>
+            <div className="flex-1 overflow-y-auto p-3.5">
+              {checkpointsLoading && checkpoints.length === 0 ? (
+                <div className="flex items-center gap-2 py-6 text-xs text-[#858078]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#c4a97d]" />
+                  Loading checkpoints...
+                </div>
+              ) : checkpoints.length === 0 ? (
+                <div className="rounded-[5px] border border-dashed border-[#242320] p-4 text-xs text-[#59554f]">
+                  Non-invasive Git snapshots are captured automatically before each turn.
+                </div>
+              ) : (
+                <div className="relative space-y-2.5 pl-4 before:absolute before:top-2 before:bottom-2 before:left-[5px] before:w-[1px] before:bg-[#242320]">
+                  {checkpoints.map((cp) => {
+                    const isActive = Boolean(cp.is_active || cp.checkpoint_id === checkpointId);
+                    const timeStr = (() => {
+                      try {
+                        return new Date(cp.created_at).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          second: "2-digit",
+                        });
+                      } catch {
+                        return cp.created_at;
+                      }
+                    })();
+                    return (
+                      <div
+                        key={cp.checkpoint_id}
+                        className={`relative rounded-[5px] border px-3 py-2.5 text-xs transition ${
+                          isActive
+                            ? "border-[#3a3328] bg-[#151411]"
+                            : "border-[#1f1e1c] bg-[#0a0a0a] hover:border-[#2c2a26]"
+                        }`}
+                      >
+                        <span
+                          className={`absolute -left-[15px] top-3.5 h-2 w-2 rounded-full border ${
+                            isActive
+                              ? "border-[#c4a97d] bg-[#c4a97d]"
+                              : "border-[#47443f] bg-[#0d0d0c]"
+                          }`}
+                        />
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-1.5 font-mono-code text-[10px]">
+                              <span className={isActive ? "text-[#c4a97d]" : "text-[#858078]"}>
+                                {cp.checkpoint_id}
+                              </span>
+                              {cp.backend === "git_tree" && (
+                                <span className="text-[#59554f]">
+                                  {cp.ref_value.slice(0, 7)}
+                                </span>
+                              )}
+                              {isActive && (
+                                <span className="rounded-[3px] border border-[#c4a97d]/40 bg-[#1c1913] px-1 py-0 text-[9px] uppercase tracking-wider text-[#c4a97d]">
+                                  Active
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] leading-snug text-[#e6e2da] break-words">
+                              {cp.label || "Workspace snapshot"}
+                            </div>
+                            <div className="font-mono-code text-[10px] text-[#59554f]">
+                              {timeStr} · {cp.backend}
+                            </div>
+                          </div>
+                          {onRestoreCheckpoint && (
+                            <button
+                              type="button"
+                              disabled={undoing}
+                              onClick={() => onRestoreCheckpoint(cp.checkpoint_id)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-[#262421] bg-[#141312] px-2 py-1 font-mono-code text-[10px] text-[#aba69d] transition hover:border-[#a61c28]/60 hover:text-[#d45b66] disabled:opacity-40"
+                              title={`Restore workspace files to ${cp.checkpoint_id}`}
+                            >
+                              <RotateCcw className="h-2.5 w-2.5" />
+                              Restore
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           </div>

@@ -17,6 +17,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from prismagent.agents.orchestrator import DeepResearchOrchestrator
 from prismagent.config import Settings, get_settings
+from prismagent.core.context import estimate_messages_tokens
 from prismagent.core.store import StateStore
 from prismagent.llm.client import build_llm_router
 from prismagent.mcp.client import MCPManager, MCPServerConfig
@@ -159,6 +160,18 @@ class UpdateAgentSessionRequest(BaseModel):
     mode: SessionMode | None = None
     approval_mode: ApprovalMode | None = None
     title: str | None = Field(default=None, max_length=120)
+
+
+class ForkSessionRequest(BaseModel):
+    up_to_message_index: int | None = None
+    title: str | None = Field(default=None, max_length=120)
+    isolated_worktree: bool = False
+
+
+class EditResendRequest(BaseModel):
+    message_index: int = Field(..., ge=0)
+    content: str = Field(..., min_length=1, max_length=20_000)
+    tier: str = Field(default="reasoning")
 
 
 def _mask_key(key: str) -> str:
@@ -689,12 +702,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         }
 
+    def _serialize_session(session: Any) -> dict[str, Any]:
+        payload = session.model_dump()
+        ctx_tokens = estimate_messages_tokens(session.messages)
+        max_ctx = max(1, int(cfg.max_context_tokens))
+        payload["context_tokens"] = ctx_tokens
+        payload["max_context_tokens"] = max_ctx
+        payload["context_pct"] = round(min(100.0, (ctx_tokens / max_ctx) * 100.0), 1)
+        return payload
+
     @api.get("/api/sessions/{session_id}")
     async def get_agent_session(session_id: str) -> dict[str, Any]:
         session = await store.get_agent_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="Agent session not found")
-        return session.model_dump()
+        return _serialize_session(session)
 
     @api.patch("/api/sessions/{session_id}")
     async def patch_agent_session(
@@ -707,9 +729,49 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 approval_mode=req.approval_mode,
                 title=req.title,
             )
-            return updated.model_dump()
+            return _serialize_session(updated)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.get("/api/sessions/{session_id}/checkpoints")
+    async def list_session_checkpoints(session_id: str) -> dict[str, Any]:
+        try:
+            items = await runtime.list_checkpoints(session_id)
+            return {"session_id": session_id, "checkpoints": items}
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.post("/api/sessions/{session_id}/fork")
+    async def fork_agent_session(
+        session_id: str, req: ForkSessionRequest
+    ) -> dict[str, Any]:
+        try:
+            forked = await runtime.fork_session(
+                session_id,
+                up_to_message_index=req.up_to_message_index,
+                title=req.title,
+                isolated_worktree=req.isolated_worktree,
+            )
+            return {
+                **_serialize_session(forked),
+                "stream_url": f"/api/sessions/{forked.session_id}/stream",
+            }
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/sessions/{session_id}/edit-resend")
+    async def edit_and_resend_message(
+        session_id: str, req: EditResendRequest
+    ) -> dict[str, Any]:
+        try:
+            return await runtime.edit_and_resend(
+                session_id,
+                message_index=req.message_index,
+                content=req.content,
+                tier=req.tier,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @api.delete("/api/sessions/{session_id}")
     async def delete_agent_session(session_id: str) -> dict[str, Any]:

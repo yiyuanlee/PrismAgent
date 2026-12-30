@@ -586,6 +586,121 @@ class AgentRuntime:
         )
         return result
 
+    async def list_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
+        session = await self.store.get_agent_session(session_id)
+        if session is None:
+            raise ValueError(f"Session '{session_id}' not found.")
+        ckpts = await self.store.list_checkpoints(session_id)
+        return [
+            {
+                **c.model_dump(),
+                "is_active": c.checkpoint_id == session.active_checkpoint_id,
+            }
+            for c in ckpts
+        ]
+
+    async def fork_session(
+        self,
+        session_id: str,
+        up_to_message_index: int | None = None,
+        title: str | None = None,
+        isolated_worktree: bool = False,
+    ) -> AgentSession:
+        """Clone an existing session up to a specific message index (optionally into an isolated worktree)."""
+        source = await self.store.get_agent_session(session_id)
+        if source is None:
+            raise ValueError(f"Session '{session_id}' not found.")
+
+        new_id = f"ag_{uuid.uuid4().hex[:10]}"
+        target_root = Path(source.workspace_root).resolve()
+        wt_branch: str | None = None
+        wt_path_str: str | None = None
+
+        if isolated_worktree:
+            wt = await self.worktrees.create(new_id)
+            target_root = wt.path
+            wt_branch = wt.branch
+            wt_path_str = str(wt.path)
+
+        msgs = list(source.messages)
+        if up_to_message_index is not None and msgs:
+            end_idx = max(0, min(up_to_message_index, len(msgs) - 1))
+            # Never split an assistant(tool_calls) message from its trailing tool results
+            while end_idx + 1 < len(msgs) and msgs[end_idx + 1].get("role") == "tool":
+                end_idx += 1
+            cloned_msgs = [dict(m) for m in msgs[: end_idx + 1]]
+        else:
+            cloned_msgs = [dict(m) for m in msgs]
+
+        if not cloned_msgs or cloned_msgs[0].get("role") != "system":
+            cloned_msgs.insert(
+                0, {"role": "system", "content": build_static_system_prompt(target_root)}
+            )
+
+        fork_title = (title or f"Fork · {source.title}").strip()[:120]
+        forked = AgentSession(
+            session_id=new_id,
+            title=fork_title,
+            workspace_root=str(target_root),
+            mode=source.mode,
+            approval_mode=source.approval_mode,
+            messages=cloned_msgs,
+            plan_steps=list(source.plan_steps),
+            session_allowlist=list(source.session_allowlist),
+            worktree_branch=wt_branch,
+            worktree_path=wt_path_str,
+            source_research_id=source.source_research_id,
+        )
+
+        ckpt = await self.checkpoints.create(
+            session_id=new_id,
+            workspace_root=target_root,
+            label=f"fork from {session_id[:10]}",
+        )
+        await self.store.save_checkpoint(ckpt)
+        forked.active_checkpoint_id = ckpt.checkpoint_id
+        await self.store.save_agent_session(forked)
+        return forked
+
+    async def edit_and_resend(
+        self,
+        session_id: str,
+        message_index: int,
+        content: str,
+        tier: str = "reasoning",
+    ) -> dict[str, Any]:
+        """Rewind conversation history to message_index and re-run with edited user prompt."""
+        clean = content.strip()
+        if not clean:
+            raise ValueError("Edited message content cannot be empty.")
+
+        self.cancel(session_id)
+        session = await self.store.get_agent_session(session_id)
+        if session is None:
+            raise ValueError(f"Session '{session_id}' not found.")
+        if message_index < 0 or message_index >= len(session.messages):
+            raise ValueError(f"Invalid message_index: {message_index}")
+        if session.messages[message_index].get("role") != "user":
+            raise ValueError("Only user messages can be edited and resent.")
+
+        session.messages = list(session.messages[:message_index])
+        session.pending_approvals = []
+        session.error = None
+        session.status = "idle"
+        await self.store.save_agent_session(session)
+        await self._emit(
+            session_id,
+            "history_rewound",
+            {"message_index": message_index, "remaining_messages": len(session.messages)},
+        )
+        self.start_turn_background(session_id, clean, tier=tier)
+        return {
+            "session_id": session_id,
+            "status": "running",
+            "rewound_to": message_index,
+            "stream_url": f"/api/sessions/{session_id}/stream",
+        }
+
     async def undo(self, session_id: str, checkpoint_id: str | None = None) -> str:
         session = await self.store.get_agent_session(session_id)
         if session is None:
@@ -600,6 +715,8 @@ class AgentRuntime:
         if ckpt is None:
             raise ValueError(f"Checkpoint '{target_id}' not found.")
         msg = await self.checkpoints.restore(ckpt)
+        session.active_checkpoint_id = ckpt.checkpoint_id
+        await self.store.save_agent_session(session)
         await self._emit(
             session_id,
             "checkpoint_restored",

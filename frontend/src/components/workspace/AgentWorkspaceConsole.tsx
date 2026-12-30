@@ -10,13 +10,16 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Command,
   FileText,
   Folder,
   GitBranch,
+  GitFork,
   GitMerge,
   ImagePlus,
   Loader2,
   Minimize2,
+  Pencil,
   Play,
   Puzzle,
   RotateCcw,
@@ -33,6 +36,8 @@ import {
   createPullRequest,
   deleteAgentSession,
   deleteSessionWorktree,
+  editResendMessage,
+  forkAgentSession,
   generateCommitMessage,
   getAgentDiff,
   getAgentEvents,
@@ -41,8 +46,10 @@ import {
   getAgentTraces,
   getHealth,
   getMountedTools,
+  getRuntimeSettings,
   learnFromSession,
   listAgentSessions,
+  listSessionCheckpoints,
   listWorkspaceFiles,
   mergeSessionWorktree,
   patchAgentSession,
@@ -52,12 +59,19 @@ import {
   undoAgentFile,
   undoAgentSession,
 } from "@/lib/api";
+import {
+  isNotificationsEnabled,
+  notifyDesktopEvent,
+  requestNotificationPermission,
+  setNotificationsEnabled,
+} from "@/lib/notifications";
 import type {
   AgentMessage,
   AgentSession,
   AgentSessionSummary,
   ApprovalDecision,
   ApprovalMode,
+  CheckpointRecord,
   DiffFileEntry,
   HealthInfo,
   ImageAttachment,
@@ -73,9 +87,11 @@ import type {
   WorkspaceFileContent,
 } from "@/lib/types";
 import { ApprovalBanner } from "./ApprovalBanner";
+import { CommandPalette, type PaletteActionItem } from "./CommandPalette";
 import { ExtensionsModal } from "./ExtensionsModal";
 import { InspectorPane, type InspectorTab, type LineRange } from "./InspectorPane";
 import { SettingsModal } from "./SettingsModal";
+import { SetupWizardModal } from "./SetupWizardModal";
 import { WorkspaceModal } from "./WorkspaceModal";
 import { WorkspaceSidebar } from "./WorkspaceSidebar";
 
@@ -98,6 +114,8 @@ interface ChatTimelineItem {
   content: string;
   reasoning?: string;
   images?: ImageAttachment[];
+  messageIndex?: number;
+  turnEndIndex?: number;
 }
 
 type StreamTimelineEntry = ChatTimelineItem | ToolTimelineCard;
@@ -203,6 +221,14 @@ export function AgentWorkspaceConsole({
   const [creatingPR, setCreatingPR] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [extensionsOpen, setExtensionsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [setupWizardOpen, setSetupWizardOpen] = useState(false);
+  const [contextPopoverOpen, setContextPopoverOpen] = useState(false);
+  const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
+  const [checkpointsLoading, setCheckpointsLoading] = useState(false);
+  const [editingMsgIdx, setEditingMsgIdx] = useState<number | null>(null);
+  const [editingDraft, setEditingDraft] = useState("");
+  const [forking, setForking] = useState(false);
   const [learning, setLearning] = useState(false);
   const [mergingWorktree, setMergingWorktree] = useState(false);
   const [removingWorktree, setRemovingWorktree] = useState(false);
@@ -276,6 +302,18 @@ export function AgentWorkspaceConsole({
       setDiffFiles([]);
     } finally {
       setDiffLoading(false);
+    }
+  }, []);
+
+  const refreshCheckpoints = useCallback(async (sessionId: string) => {
+    setCheckpointsLoading(true);
+    try {
+      const list = await listSessionCheckpoints(sessionId);
+      setCheckpoints(list);
+    } catch {
+      setCheckpoints([]);
+    } finally {
+      setCheckpointsLoading(false);
     }
   }, []);
 
@@ -428,6 +466,11 @@ export function AgentWorkspaceConsole({
           setDiffText(data.preview_diff);
           setInspectorTab("diff");
         }
+        notifyDesktopEvent({
+          kind: "approval",
+          title: `PRISM · Approval Required (${data.tool_name})`,
+          body: data.reason || `Confirm tool execution for ${data.tool_name}.`,
+        });
         void syncSession(sessionId);
       });
 
@@ -472,8 +515,14 @@ export function AgentWorkspaceConsole({
 
       es.addEventListener("turn_done", () => {
         flushStreamingToTimeline();
+        notifyDesktopEvent({
+          kind: "done",
+          title: "PRISM · Turn Complete",
+          body: "Your agent has finished responding.",
+        });
         void syncSession(sessionId);
         void refreshDiff(sessionId);
+        void refreshCheckpoints(sessionId);
         void refreshSessions();
       });
 
@@ -493,11 +542,24 @@ export function AgentWorkspaceConsole({
         if (data.error) {
           flushStreamingToTimeline();
           setErrorBanner(String(data.error));
+          notifyDesktopEvent({
+            kind: "error",
+            title: "PRISM · Run Error",
+            body: String(data.error).slice(0, 140),
+          });
           void syncSession(sessionId);
         }
       });
     },
-    [closeStream, flushStreamingToTimeline, refreshDiff, refreshFiles, refreshSessions, syncSession]
+    [
+      closeStream,
+      flushStreamingToTimeline,
+      refreshCheckpoints,
+      refreshDiff,
+      refreshFiles,
+      refreshSessions,
+      syncSession,
+    ]
   );
 
   const hydrateSession = useCallback(
@@ -531,11 +593,20 @@ export function AgentWorkspaceConsole({
         const { text, images } = extractMessageParts(m.content);
         if (m.role === "user") {
           const cleaned = text.replace(/^<runtime_context[^>]*\/>\n?/, "");
+          let turnEnd = sess.messages.length - 1;
+          for (let j = i + 1; j < sess.messages.length; j++) {
+            if (sess.messages[j].role === "user") {
+              turnEnd = j - 1;
+              break;
+            }
+          }
           rebuilt.push({
             kind: "user",
             id: `u-${i}`,
             content: cleaned,
             images: images.length > 0 ? images : undefined,
+            messageIndex: i,
+            turnEndIndex: turnEnd,
           });
         } else if (m.role === "assistant") {
           if (text) {
@@ -578,11 +649,14 @@ export function AgentWorkspaceConsole({
       }
       setTimeline(rebuilt);
       setTerminalLogs(term.slice(-300));
+      setEditingMsgIdx(null);
+      setEditingDraft("");
       void refreshDiff(sessionId);
+      void refreshCheckpoints(sessionId);
       void syncSession(sessionId);
       connectStream(sessionId);
     },
-    [connectStream, refreshDiff, syncSession]
+    [connectStream, refreshCheckpoints, refreshDiff, syncSession]
   );
 
   const refreshTools = useCallback(async () => {
@@ -598,11 +672,24 @@ export function AgentWorkspaceConsole({
   useEffect(() => {
     const boot = async () => {
       try {
-        const [h, t] = await Promise.all([getHealth(), getMountedTools()]);
+        const [h, t, cfg] = await Promise.all([
+          getHealth(),
+          getMountedTools(),
+          getRuntimeSettings().catch(() => null),
+        ]);
         setHealth(h);
         setWorkspaceRoot(h.workspace);
         setTools(t.tools);
         setMcpServers(t.mcp_servers);
+        if (
+          cfg &&
+          cfg.llm_provider !== "mock" &&
+          !cfg.api_key_configured &&
+          typeof window !== "undefined" &&
+          window.sessionStorage.getItem("prism_setup_dismissed") !== "1"
+        ) {
+          setSetupWizardOpen(true);
+        }
         await Promise.all([refreshFiles(), refreshSessions(h.workspace)]);
       } catch {
         setErrorBanner("Backend offline — start FastAPI via `prism serve --port 8000`.");
@@ -611,6 +698,18 @@ export function AgentWorkspaceConsole({
     void boot();
     return () => closeStream();
   }, [closeStream, refreshFiles, refreshSessions]);
+
+  // Global ⌘K / Ctrl+K shortcut for Command Palette
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // Auto-open a thread handed off from Deep Research ("Apply to Workspace")
   useEffect(() => {
@@ -983,6 +1082,7 @@ export function AgentWorkspaceConsole({
       if (!sid) return;
 
       const isSteering = activeSession?.status === "running";
+      const predictedIdx = isSteering ? undefined : activeSession?.messages.length ?? 1;
       setTimeline((prev) => [
         ...prev,
         {
@@ -990,6 +1090,7 @@ export function AgentWorkspaceConsole({
           id: `user-${Date.now()}`,
           content: isSteering ? `[Steering] ${content}` : content,
           images: imagesToSend.length > 0 ? imagesToSend : undefined,
+          messageIndex: predictedIdx,
         },
       ]);
       await sendAgentMessage(sid, content, modelTier, imagesToSend);
@@ -1027,21 +1128,78 @@ export function AgentWorkspaceConsole({
     }
   };
 
-  const handleUndo = async () => {
+  const handleUndo = async (checkpointId?: string) => {
     if (!activeSession) return;
     setUndoing(true);
     try {
-      const res = await undoAgentSession(activeSession.session_id);
+      const res = await undoAgentSession(activeSession.session_id, checkpointId);
       setTimeline((prev) => [
         ...prev,
         { kind: "system", id: `undo-${Date.now()}`, content: res.message },
       ]);
-      await refreshDiff(activeSession.session_id);
-      await refreshFiles();
+      await Promise.all([
+        syncSession(activeSession.session_id),
+        refreshDiff(activeSession.session_id),
+        refreshCheckpoints(activeSession.session_id),
+        refreshFiles(),
+      ]);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Revert failed");
     } finally {
       setUndoing(false);
+    }
+  };
+
+  const handleForkSession = async (
+    upToMessageIndex?: number,
+    isolatedWorktree = false
+  ) => {
+    if (!activeSession) return;
+    setForking(true);
+    setErrorBanner(null);
+    try {
+      const forked = await forkAgentSession(activeSession.session_id, {
+        up_to_message_index: upToMessageIndex,
+        isolated_worktree: isolatedWorktree,
+      });
+      await refreshSessions();
+      await hydrateSession(forked.session_id);
+      setTimeline((prev) => [
+        ...prev,
+        {
+          kind: "system",
+          id: `fork-${Date.now()}`,
+          content: isolatedWorktree
+            ? `Forked into isolated worktree (${forked.worktree_branch || "branch"}).`
+            : `Forked from "${activeSession.title}".`,
+        },
+      ]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to fork thread");
+    } finally {
+      setForking(false);
+    }
+  };
+
+  const handleEditResend = async (messageIndex: number) => {
+    if (!activeSession) return;
+    const text = editingDraft.trim();
+    if (!text) return;
+    setEditingMsgIdx(null);
+    setEditingDraft("");
+    setErrorBanner(null);
+    setSending(true);
+    try {
+      await editResendMessage(activeSession.session_id, {
+        message_index: messageIndex,
+        content: text,
+        tier: modelTier,
+      });
+      await hydrateSession(activeSession.session_id);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to edit & resend");
+    } finally {
+      setSending(false);
     }
   };
 
@@ -1152,6 +1310,161 @@ export function AgentWorkspaceConsole({
       ? health?.fast_model || "MiniMax-M3.1-Flash"
       : health?.reasoning_model || "MiniMax-M4";
 
+  const ctxTokens = activeSession?.context_tokens ?? 0;
+  const maxCtxTokens = activeSession?.max_context_tokens ?? 64_000;
+  const ctxPct = activeSession?.context_pct ?? 0;
+  const cacheHitPct =
+    activeSession && activeSession.total_tokens > 0
+      ? Math.min(100, Math.round((activeSession.cached_tokens / activeSession.total_tokens) * 100))
+      : 0;
+  const ctxBarColor =
+    ctxPct >= 85 ? "bg-[#a61c28]" : ctxPct >= 65 ? "bg-[#c4a97d]" : "bg-[#ccc8bf]";
+
+  const paletteActions: PaletteActionItem[] = [
+    {
+      id: "act-new-thread",
+      group: "Action",
+      label: "New Thread",
+      detail: "Start a fresh conversation in active workspace",
+      icon: "plus",
+      onSelect: () => void handleNewSession(false),
+    },
+    {
+      id: "act-new-worktree",
+      group: "Action",
+      label: "New Isolated Worktree Thread",
+      detail: "Branch a parallel Git worktree for safe edits",
+      icon: "worktree",
+      onSelect: () => void handleNewSession(true),
+    },
+    {
+      id: "act-switch-ws",
+      group: "Action",
+      label: "Switch Workspace Repository",
+      detail: workspaceName,
+      icon: "workspace",
+      onSelect: () => setWorkspacePickerOpen(true),
+    },
+    ...(activeSession
+      ? [
+          {
+            id: "act-fork-thread",
+            group: "Action" as const,
+            label: "Fork Current Thread",
+            detail: "Branch conversation to explore an alternative approach",
+            icon: "fork" as const,
+            onSelect: () => void handleForkSession(undefined, false),
+          },
+          {
+            id: "act-fork-worktree",
+            group: "Action" as const,
+            label: "Fork Thread into Isolated Worktree",
+            detail: "Clone history + dedicated Git branch",
+            icon: "worktree" as const,
+            onSelect: () => void handleForkSession(undefined, true),
+          },
+          {
+            id: "act-compact",
+            group: "Action" as const,
+            label: "Compact Context",
+            detail: `${Math.round(ctxTokens / 1000)}k / ${Math.round(maxCtxTokens / 1000)}k (${ctxPct}%)`,
+            shortcut: "/compact",
+            icon: "compact" as const,
+            onSelect: () => void handleCompact(),
+          },
+          {
+            id: "act-history",
+            group: "Action" as const,
+            label: "Open Checkpoint Timeline",
+            detail: `${checkpoints.length} snapshots`,
+            icon: "history" as const,
+            onSelect: () => {
+              setInspectorTab("history");
+              void refreshCheckpoints(activeSession.session_id);
+            },
+          },
+          {
+            id: "act-revert",
+            group: "Action" as const,
+            label: "Revert Last Checkpoint",
+            shortcut: "/undo",
+            icon: "revert" as const,
+            onSelect: () => void handleUndo(),
+          },
+          {
+            id: "act-learn",
+            group: "Action" as const,
+            label: "Distill Skill from Thread",
+            shortcut: "/learn",
+            icon: "learn" as const,
+            onSelect: () => void handleLearn(),
+          },
+        ]
+      : []),
+    {
+      id: "act-toggle-plan",
+      group: "Action",
+      label:
+        (activeSession?.mode || defaultMode) === "plan"
+          ? "Switch to Code Mode"
+          : "Switch to Plan Mode",
+      detail: "Toggle read-only planning vs implementation",
+      icon: "mode",
+      onSelect: () =>
+        void handleUpdateMode(
+          (activeSession?.mode || defaultMode) === "plan" ? "code" : "plan"
+        ),
+    },
+    {
+      id: "act-toggle-notify",
+      group: "Action",
+      label: isNotificationsEnabled()
+        ? "Disable Desktop Notifications"
+        : "Enable Desktop Notifications",
+      detail: "Alert on approvals & long-run completion",
+      icon: "notify",
+      onSelect: () => {
+        const next = !isNotificationsEnabled();
+        if (next) {
+          void requestNotificationPermission();
+        }
+        setNotificationsEnabled(next);
+        setTimeline((prev) => [
+          ...prev,
+          {
+            kind: "system",
+            id: `ntf-${Date.now()}`,
+            content: next
+              ? "Desktop notifications enabled."
+              : "Desktop notifications disabled.",
+          },
+        ]);
+      },
+    },
+    {
+      id: "act-extensions",
+      group: "Action",
+      label: "Open Extensions (PRISM.md · Skills · MCP)",
+      icon: "extensions",
+      onSelect: () => setExtensionsOpen(true),
+    },
+    {
+      id: "act-settings",
+      group: "Action",
+      label: "Open Model & API Settings",
+      icon: "settings",
+      onSelect: () => setSettingsOpen(true),
+    },
+    {
+      id: "act-wizard",
+      group: "Action",
+      label: "Open First-Time Setup Wizard",
+      detail: "Verify provider key & fetch models",
+      icon: "wizard",
+      onSelect: () => setSetupWizardOpen(true),
+    },
+  ];
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#0a0a0a] text-[#f5f3ee]">
       {/* Architectural 44px Top Bar (Givenchy Couture × Codex) */}
@@ -1208,14 +1521,115 @@ export function AgentWorkspaceConsole({
         {/* Right Utility Controls (Minimal Top Bar) */}
         <div className="flex items-center gap-2">
           {activeSession && (
-            <div className="hidden md:flex items-center gap-2 pr-1 font-mono-code text-[11px] text-[#7a7670]">
-              <span>{activeSession.total_tokens.toLocaleString()} tok</span>
-              <span className="text-[#2c2a26]">·</span>
-              <span className="text-[#c4a97d]">
-                ${activeSession.estimated_cost_usd.toFixed(4)}
-              </span>
+            <div className="relative hidden md:block">
+              <button
+                type="button"
+                onClick={() => setContextPopoverOpen((v) => !v)}
+                className="inline-flex items-center gap-2 rounded-[4px] border border-[#1f1e1c] bg-[#10100f] px-2 py-1 font-mono-code text-[11px] text-[#858078] transition hover:border-[#34312c] hover:text-[#f5f3ee]"
+                title="Context window health, prompt cache hit rate & token usage"
+              >
+                <span className="h-1 w-9 overflow-hidden rounded-full bg-[#242320]">
+                  <span
+                    className={`block h-full transition-all ${ctxBarColor}`}
+                    style={{ width: `${Math.max(4, Math.min(100, ctxPct))}%` }}
+                  />
+                </span>
+                <span
+                  className={
+                    ctxPct >= 85
+                      ? "text-[#d45b66]"
+                      : ctxPct >= 65
+                      ? "text-[#c4a97d]"
+                      : "text-[#ccc8bf]"
+                  }
+                >
+                  {ctxPct.toFixed(0)}%
+                </span>
+                <span className="text-[#2c2a26]">·</span>
+                <span>{activeSession.total_tokens.toLocaleString()} tok</span>
+                <span className="text-[#2c2a26]">·</span>
+                <span className="text-[#c4a97d]">
+                  ${activeSession.estimated_cost_usd.toFixed(4)}
+                </span>
+              </button>
+
+              {contextPopoverOpen && (
+                <div className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-[6px] border border-[#2c2a26] bg-[#0e0e0d] p-3.5 text-xs shadow-2xl space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono-code text-[10px] uppercase tracking-[0.16em] text-[#c4a97d]">
+                      Context & Telemetry
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setContextPopoverOpen(false)}
+                      className="text-[#59554f] hover:text-[#f5f3ee]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between font-mono-code text-[11px]">
+                      <span className="text-[#858078]">Context Window</span>
+                      <span className="text-[#f5f3ee]">
+                        {(ctxTokens / 1000).toFixed(1)}k / {(maxCtxTokens / 1000).toFixed(0)}k
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1f1e1c]">
+                      <div
+                        className={`h-full transition-all ${ctxBarColor}`}
+                        style={{ width: `${Math.max(2, Math.min(100, ctxPct))}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="divide-y divide-[#1a1917] border-y border-[#1a1917] font-mono-code text-[11px]">
+                    <div className="flex items-center justify-between py-1.5">
+                      <span className="text-[#7a7670]">Prompt Cache</span>
+                      <span className="text-[#6fae8a]">
+                        {activeSession.cached_tokens.toLocaleString()} ({cacheHitPct}%)
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between py-1.5">
+                      <span className="text-[#7a7670]">Total Tokens</span>
+                      <span className="text-[#ccc8bf]">
+                        {activeSession.total_tokens.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between py-1.5">
+                      <span className="text-[#7a7670]">Est. Cost</span>
+                      <span className="text-[#c4a97d]">
+                        ${activeSession.estimated_cost_usd.toFixed(4)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={compacting}
+                    onClick={() => {
+                      setContextPopoverOpen(false);
+                      void handleCompact();
+                    }}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-[4px] border border-[#2c2a26] bg-[#141312] py-1.5 font-mono-code text-[11px] text-[#ccc8bf] transition hover:border-[#c4a97d]/60 hover:text-[#f5f3ee] disabled:opacity-40"
+                  >
+                    <Minimize2 className="h-3 w-3" />
+                    Compact Context Now
+                  </button>
+                </div>
+              )}
             </div>
           )}
+
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            className="inline-flex items-center gap-1 rounded-[4px] border border-[#242320] bg-[#111110] px-2 py-1 font-mono-code text-[11px] text-[#9f9a91] transition hover:border-[#c4a97d]/60 hover:text-[#f5f3ee]"
+            title="Command Palette (⌘K / Ctrl+K)"
+          >
+            <Command className="h-3 w-3" />
+            <span>K</span>
+          </button>
 
           <button
             type="button"
@@ -1345,10 +1759,12 @@ export function AgentWorkspaceConsole({
                     if (item.content.startsWith("<research_handoff")) {
                       return <ResearchHandoffCard key={item.id} content={item.content} />;
                     }
+                    const isEditingThis =
+                      editingMsgIdx !== null && item.messageIndex === editingMsgIdx;
                     return (
                       <div
                         key={item.id}
-                        className="rounded-[6px] border border-[#242320] bg-[#141312] px-4 py-3 text-sm text-[#f5f3ee] space-y-2.5"
+                        className="group relative rounded-[6px] border border-[#242320] bg-[#141312] px-4 py-3 text-sm text-[#f5f3ee] space-y-2.5"
                       >
                         {item.images && item.images.length > 0 && (
                           <div className="flex flex-wrap gap-2">
@@ -1363,8 +1779,83 @@ export function AgentWorkspaceConsole({
                             ))}
                           </div>
                         )}
-                        {item.content && (
-                          <div className="whitespace-pre-wrap leading-relaxed">{item.content}</div>
+                        {isEditingThis && item.messageIndex !== undefined ? (
+                          <div className="space-y-2">
+                            <textarea
+                              rows={3}
+                              value={editingDraft}
+                              onChange={(e) => setEditingDraft(e.target.value)}
+                              className="w-full resize-none rounded-[4px] border border-[#c4a97d]/60 bg-[#0d0d0c] p-2.5 text-sm text-[#f5f3ee] outline-none"
+                              autoFocus
+                            />
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingMsgIdx(null);
+                                  setEditingDraft("");
+                                }}
+                                className="rounded-[4px] border border-[#262421] bg-[#171614] px-2.5 py-1 text-[11px] text-[#aba69d] hover:text-[#f5f3ee]"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!editingDraft.trim() || sending}
+                                onClick={() => void handleEditResend(item.messageIndex!)}
+                                className="rounded-[4px] bg-[#f5f3ee] px-3 py-1 text-[11px] font-medium text-[#0a0a0a] hover:bg-[#e5e1d8] disabled:opacity-40"
+                              >
+                                Save & Resend
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            {item.content && (
+                              <div className="whitespace-pre-wrap leading-relaxed pr-16">
+                                {item.content}
+                              </div>
+                            )}
+                            {item.messageIndex !== undefined && !isRunning && (
+                              <div className="absolute right-2.5 top-2 flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingMsgIdx(item.messageIndex!);
+                                    setEditingDraft(item.content);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-[3px] border border-[#262421] bg-[#111110] px-1.5 py-0.5 font-mono-code text-[10px] text-[#858078] transition hover:border-[#c4a97d]/60 hover:text-[#f5f3ee]"
+                                  title="Edit prompt and re-run from here"
+                                >
+                                  <Pencil className="h-2.5 w-2.5" />
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={forking}
+                                  onClick={() =>
+                                    void handleForkSession(item.turnEndIndex, false)
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-[3px] border border-[#262421] bg-[#111110] px-1.5 py-0.5 font-mono-code text-[10px] text-[#858078] transition hover:border-[#c4a97d]/60 hover:text-[#c4a97d] disabled:opacity-40"
+                                  title="Fork thread from this turn"
+                                >
+                                  <GitFork className="h-2.5 w-2.5" />
+                                  Fork
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={forking}
+                                  onClick={() =>
+                                    void handleForkSession(item.turnEndIndex, true)
+                                  }
+                                  className="inline-flex items-center gap-0.5 rounded-[3px] border border-[#262421] bg-[#111110] px-1.5 py-0.5 font-mono-code text-[10px] text-[#858078] transition hover:border-[#c4a97d]/60 hover:text-[#c4a97d] disabled:opacity-40"
+                                  title="Fork thread into an isolated Git worktree"
+                                >
+                                  <GitBranch className="h-2.5 w-2.5" />
+                                </button>
+                              </div>
+                            )}
+                          </>
                         )}
                       </div>
                     );
@@ -1764,6 +2255,12 @@ export function AgentWorkspaceConsole({
           filePreviewLoading={filePreviewLoading}
           highlightLines={highlightLines}
           onCiteLines={handleCiteCodeLines}
+          checkpoints={checkpoints}
+          checkpointsLoading={checkpointsLoading}
+          onRefreshCheckpoints={() =>
+            activeSession && void refreshCheckpoints(activeSession.session_id)
+          }
+          onRestoreCheckpoint={(ckptId) => void handleUndo(ckptId)}
           traces={traces}
         />
       </div>
@@ -1784,6 +2281,27 @@ export function AgentWorkspaceConsole({
         open={workspacePickerOpen}
         onClose={() => setWorkspacePickerOpen(false)}
         onSwitched={(root, name) => void handleWorkspaceSwitched(root, name)}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        actions={paletteActions}
+        sessions={sessions}
+        files={files}
+        onSelectSession={(sid) => void hydrateSession(sid)}
+        onSelectFile={(path) => void handleSelectFile(path, null)}
+      />
+
+      <SetupWizardModal
+        open={setupWizardOpen}
+        onClose={() => {
+          if (typeof window !== "undefined") {
+            window.sessionStorage.setItem("prism_setup_dismissed", "1");
+          }
+          setSetupWizardOpen(false);
+        }}
+        onCompleted={handleSettingsSaved}
       />
     </div>
   );

@@ -1,12 +1,21 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Check, Loader2, RefreshCw, X } from "lucide-react";
+import { Bell, Check, Loader2, RefreshCw, X } from "lucide-react";
 import {
   getRuntimeSettings,
   probeProviderModels,
   updateRuntimeSettings,
 } from "@/lib/api";
+import {
+  getNotificationPermission,
+  isNotificationSoundEnabled,
+  isNotificationsEnabled,
+  notifyDesktopEvent,
+  requestNotificationPermission,
+  setNotificationSoundEnabled,
+  setNotificationsEnabled,
+} from "@/lib/notifications";
 import type { ApprovalMode, RuntimeSettings } from "@/lib/types";
 
 interface SettingsModalProps {
@@ -76,12 +85,18 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
   const [discoveredModels, setDiscoveredModels] = useState<string[]>([]);
   const [probeStatus, setProbeStatus] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [notifyEnabled, setNotifyEnabled] = useState(false);
+  const [notifySound, setNotifySound] = useState(true);
+  const [notifyPerm, setNotifyPerm] = useState<NotificationPermission | "unsupported">("default");
 
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
     setProbeStatus(null);
     setApiKey("");
+    setNotifyEnabled(isNotificationsEnabled());
+    setNotifySound(isNotificationSoundEnabled());
+    setNotifyPerm(getNotificationPermission());
     setLoading(true);
     void getRuntimeSettings()
       .then((s) => {
@@ -339,6 +354,68 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
               />
               Persist updated settings to local <code className="text-[#ccc8bf]">.env</code>
             </label>
+
+            {/* Desktop Notifications Preference */}
+            <div className="rounded-[5px] border border-[#1f1e1c] bg-[#121211] p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Bell className="h-3.5 w-3.5 text-[#c4a97d]" />
+                  <span className="font-mono-code text-[10px] uppercase tracking-[0.14em] text-[#ccc8bf]">
+                    Desktop Notifications
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = !notifyEnabled;
+                      if (next && notifyPerm !== "granted" && notifyPerm !== "unsupported") {
+                        const res = await requestNotificationPermission();
+                        setNotifyPerm(res);
+                      }
+                      setNotifyEnabled(next);
+                      setNotificationsEnabled(next);
+                    }}
+                    className={`rounded-[4px] border px-2 py-0.5 font-mono-code text-[10px] transition ${
+                      notifyEnabled
+                        ? "border-[#c4a97d]/70 bg-[#1c1913] text-[#c4a97d]"
+                        : "border-[#262421] bg-[#161513] text-[#7a7670] hover:text-[#f5f3ee]"
+                    }`}
+                  >
+                    {notifyEnabled ? "Enabled" : "Disabled"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      notifyDesktopEvent({
+                        kind: "done",
+                        title: "PRISM · Notifications Active",
+                        body: "You will be notified when approvals are required or long runs complete.",
+                        force: true,
+                      })
+                    }
+                    className="rounded-[4px] border border-[#262421] bg-[#161513] px-2 py-0.5 font-mono-code text-[10px] text-[#aba69d] transition hover:border-[#c4a97d]/50 hover:text-[#f5f3ee]"
+                  >
+                    Test
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-[#7a7670]">
+                <span>Alert on approval requests, turn completion & errors when unfocused.</span>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer shrink-0 ml-2">
+                  <input
+                    type="checkbox"
+                    checked={notifySound}
+                    onChange={(e) => {
+                      setNotifySound(e.target.checked);
+                      setNotificationSoundEnabled(e.target.checked);
+                    }}
+                    className="accent-[#c4a97d]"
+                  />
+                  <span className="font-mono-code text-[10px]">Chime</span>
+                </label>
+              </div>
+            </div>
 
             <div className="flex items-center justify-end gap-2 border-t border-[#1f1e1c] pt-3.5">
               <button

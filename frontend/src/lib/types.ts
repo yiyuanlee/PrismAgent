@@ -224,6 +224,9 @@ export interface AgentSession {
   total_tokens: number;
   cached_tokens: number;
   estimated_cost_usd: number;
+  context_tokens?: number;
+  max_context_tokens?: number;
+  context_pct?: number;
   error?: string | null;
   created_at: string;
   updated_at: string;
@@ -350,4 +353,15 @@ export interface SubagentActivity {
   status: string;
   prompt?: string;
   summary?: string;
+}
+
+export interface CheckpointRecord {
+  checkpoint_id: string;
+  session_id: string;
+  workspace_root: string;
+  backend: "git_tree" | "file_backup" | string;
+  ref_value: string;
+  label: string;
+  created_at: string;
+  is_active?: boolean;
 }

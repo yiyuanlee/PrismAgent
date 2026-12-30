@@ -110,6 +110,8 @@ class CheckpointManager:
 
     async def diff_since(self, checkpoint: CheckpointRecord) -> str:
         root = Path(checkpoint.workspace_root).resolve()
+        if not root.exists():
+            return ""
         if checkpoint.backend == "git_tree":
             with tempfile.NamedTemporaryFile(delete=False) as tmp_idx:
                 tmp_idx_path = Path(tmp_idx.name)

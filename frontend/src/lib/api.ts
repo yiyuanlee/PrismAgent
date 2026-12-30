@@ -6,6 +6,7 @@ import type {
   ApprovalDecision,
   ApprovalMode,
   BrowseResponse,
+  CheckpointRecord,
   DiffFileEntry,
   ExtensionsResponse,
   HealthInfo,
@@ -372,6 +373,47 @@ export async function createPullRequest(
   return apiFetch(`/api/sessions/${sessionId}/pr`, {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function listSessionCheckpoints(
+  sessionId: string
+): Promise<CheckpointRecord[]> {
+  const data = await apiFetch<{ checkpoints: CheckpointRecord[] }>(
+    `/api/sessions/${sessionId}/checkpoints`
+  );
+  return data.checkpoints;
+}
+
+export async function forkAgentSession(
+  sessionId: string,
+  payload?: {
+    up_to_message_index?: number;
+    title?: string;
+    isolated_worktree?: boolean;
+  }
+): Promise<AgentSession & { stream_url: string }> {
+  return apiFetch(`/api/sessions/${sessionId}/fork`, {
+    method: "POST",
+    body: JSON.stringify({
+      up_to_message_index: payload?.up_to_message_index ?? null,
+      title: payload?.title ?? null,
+      isolated_worktree: Boolean(payload?.isolated_worktree),
+    }),
+  });
+}
+
+export async function editResendMessage(
+  sessionId: string,
+  payload: { message_index: number; content: string; tier?: "fast" | "reasoning" }
+): Promise<{ session_id: string; status: string; rewound_to: number; stream_url: string }> {
+  return apiFetch(`/api/sessions/${sessionId}/edit-resend`, {
+    method: "POST",
+    body: JSON.stringify({
+      message_index: payload.message_index,
+      content: payload.content,
+      tier: payload.tier || "reasoning",
+    }),
   });
 }
 
