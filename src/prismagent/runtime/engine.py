@@ -23,6 +23,8 @@ from prismagent.schemas import (
     ApprovalDecision,
     ApprovalMode,
     ApprovalRule,
+    ArenaCandidate,
+    ArenaRun,
     PendingApproval,
     PlanStep,
     RuleEffect,
@@ -51,6 +53,7 @@ from prismagent.tools.workspace.fs import (
 )
 from prismagent.tools.workspace.search import GrepSearchTool
 from prismagent.tools.workspace.shell import ManageTaskTool, RunCommandTool, TaskManager
+from prismagent.tools.workspace.web_verify import VerifyWebPageTool
 
 
 class AgentRuntime:
@@ -133,6 +136,7 @@ class AgentRuntime:
             )
         )
         reg.register(ManageTaskTool(self.task_manager))
+        reg.register(VerifyWebPageTool(self.settings.artifacts_dir))
         reg.register(p_tool)
 
         # Research & artifact tools
@@ -703,6 +707,222 @@ class AgentRuntime:
             "stderr": raw_err[:65_536].decode("utf-8", errors="replace"),
             "duration_ms": duration_ms,
         }
+
+    # =====================================================================
+    # v0.8 Best-of-N Parallel Worktree Arena
+    # =====================================================================
+
+    async def start_arena(
+        self,
+        prompt: str,
+        candidates_spec: list[dict[str, str]] | None = None,
+        verify_command: str = "",
+        title: str | None = None,
+    ) -> ArenaRun:
+        clean_prompt = prompt.strip()
+        if not clean_prompt:
+            raise ValueError("Arena prompt cannot be empty.")
+
+        specs = candidates_spec or [
+            {
+                "label": "Candidate A · Reasoning",
+                "tier": "reasoning",
+                "extra_instruction": "Prioritize clean, minimal, well-tested changes.",
+            },
+            {
+                "label": "Candidate B · Alternative",
+                "tier": "fast",
+                "extra_instruction": "Explore an alternative, concise architecture or refactoring path.",
+            },
+        ]
+        if len(specs) < 2 or len(specs) > 4:
+            raise ValueError("Arena requires between 2 and 4 candidates.")
+
+        arena_id = f"arena_{uuid.uuid4().hex[:8]}"
+        arena_title = (title or clean_prompt[:72]).strip()
+        created_candidates: list[ArenaCandidate] = []
+
+        for idx, spec in enumerate(specs, start=1):
+            label = str(spec.get("label") or f"Candidate {idx}").strip()[:60]
+            tier_val = "fast" if spec.get("tier") == "fast" else "reasoning"
+            extra = str(spec.get("extra_instruction") or "").strip()
+
+            sess = await self.create_session(
+                title=f"[Arena] {label}: {arena_title[:40]}",
+                mode="code",
+                approval_mode="full-auto",
+                isolated_worktree=True,
+            )
+            full_prompt = (
+                f"{clean_prompt}\n\n[Candidate Strategy — {label}]: {extra}"
+                if extra
+                else clean_prompt
+            )
+            self.start_turn_background(sess.session_id, full_prompt, tier=tier_val)
+            created_candidates.append(
+                ArenaCandidate(
+                    label=label,
+                    session_id=sess.session_id,
+                    tier=tier_val,
+                    extra_instruction=extra,
+                    worktree_branch=sess.worktree_branch,
+                )
+            )
+
+        arena = ArenaRun(
+            arena_id=arena_id,
+            title=arena_title,
+            prompt=clean_prompt,
+            workspace_root=str(self.workspace_root),
+            verify_command=verify_command.strip(),
+            status="running",
+            candidates=created_candidates,
+        )
+        await self.store.save_arena_run(arena)
+        return arena
+
+    async def get_arena_detail(self, arena_id: str) -> dict[str, Any]:
+        arena = await self.store.get_arena_run(arena_id)
+        if arena is None:
+            raise ValueError(f"Arena '{arena_id}' not found.")
+
+        hydrated: list[dict[str, Any]] = []
+        any_running = False
+        for c in arena.candidates:
+            sess = await self.store.get_agent_session(c.session_id)
+            if sess is None:
+                hydrated.append(
+                    {
+                        **c.model_dump(),
+                        "session_status": "deleted",
+                        "total_tokens": 0,
+                        "estimated_cost_usd": 0.0,
+                        "summary": "",
+                        "diff": "",
+                        "files": [],
+                        "added": 0,
+                        "removed": 0,
+                    }
+                )
+                continue
+
+            if sess.status in {"running", "awaiting_approval"} or self.is_running(c.session_id):
+                any_running = True
+
+            last_asst = ""
+            for m in reversed(sess.messages):
+                if m.get("role") == "assistant" and isinstance(m.get("content"), str) and m["content"].strip():
+                    last_asst = m["content"].strip()
+                    break
+
+            try:
+                _, diff_text, files = await self.get_diff_structured(c.session_id)
+            except (ValueError, RuntimeError):
+                diff_text, files = "", []
+
+            total_added = sum(int(f.get("added", 0)) for f in files)
+            total_removed = sum(int(f.get("removed", 0)) for f in files)
+            hydrated.append(
+                {
+                    **c.model_dump(),
+                    "session_status": sess.status,
+                    "error": sess.error,
+                    "total_tokens": sess.total_tokens,
+                    "cached_tokens": sess.cached_tokens,
+                    "estimated_cost_usd": sess.estimated_cost_usd,
+                    "summary": last_asst[:1200],
+                    "diff": diff_text,
+                    "files": files,
+                    "added": total_added,
+                    "removed": total_removed,
+                }
+            )
+
+        if arena.status == "running" and not any_running:
+            arena.status = "ready"
+            await self.store.save_arena_run(arena)
+
+        return {
+            **arena.model_dump(),
+            "candidates": hydrated,
+        }
+
+    async def verify_arena(
+        self, arena_id: str, command: str | None = None
+    ) -> dict[str, Any]:
+        arena = await self.store.get_arena_run(arena_id)
+        if arena is None:
+            raise ValueError(f"Arena '{arena_id}' not found.")
+        cmd = (command if command is not None else arena.verify_command).strip()
+        if not cmd:
+            raise ValueError("Verification command cannot be empty.")
+        arena.verify_command = cmd
+
+        async def _verify_one(cand: ArenaCandidate) -> None:
+            try:
+                res = await self.exec_terminal_command(
+                    command=cmd, cwd=".", session_id=cand.session_id, timeout_seconds=90.0
+                )
+                cand.verify_result = res
+            except Exception as exc:  # noqa: BLE001
+                cand.verify_result = {
+                    "command": cmd,
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": str(exc),
+                    "duration_ms": 0.0,
+                }
+
+        await asyncio.gather(*(_verify_one(c) for c in arena.candidates))
+        await self.store.save_arena_run(arena)
+        return await self.get_arena_detail(arena_id)
+
+    async def pick_arena_winner(
+        self,
+        arena_id: str,
+        winner_session_id: str,
+        commit_message: str | None = None,
+        cleanup_losers: bool = True,
+    ) -> dict[str, Any]:
+        arena = await self.store.get_arena_run(arena_id)
+        if arena is None:
+            raise ValueError(f"Arena '{arena_id}' not found.")
+        valid_ids = {c.session_id for c in arena.candidates}
+        if winner_session_id not in valid_ids:
+            raise ValueError(f"Session '{winner_session_id}' is not a candidate in arena '{arena_id}'.")
+
+        merge_res = await self.merge_session_worktree(
+            winner_session_id,
+            commit_message=commit_message or f"feat(arena): merge {arena.title[:60]}",
+        )
+        cleaned: list[str] = []
+        if cleanup_losers:
+            for c in arena.candidates:
+                if c.session_id != winner_session_id:
+                    try:
+                        await self.remove_session_worktree(c.session_id)
+                        cleaned.append(c.session_id)
+                    except (ValueError, RuntimeError):
+                        pass
+
+        arena.status = "completed"
+        arena.winner_session_id = winner_session_id
+        arena.winner_merge_message = merge_res.get("message", "")
+        await self.store.save_arena_run(arena)
+        return {
+            "arena_id": arena_id,
+            "winner_session_id": winner_session_id,
+            "merge": merge_res,
+            "cleaned_losers": cleaned,
+        }
+
+    async def delete_arena(self, arena_id: str) -> bool:
+        arena = await self.store.get_arena_run(arena_id)
+        if arena is None:
+            return False
+        for c in arena.candidates:
+            await self.delete_session(c.session_id)
+        return await self.store.delete_arena_run(arena_id)
 
     async def list_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
         session = await self.store.get_agent_session(session_id)

@@ -100,6 +100,33 @@ class ApprovalRule(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+class ArenaCandidate(BaseModel):
+    """One isolated worktree contestant inside a Best-of-N Arena run."""
+
+    label: str
+    session_id: str
+    tier: Literal["reasoning", "fast"] = "reasoning"
+    extra_instruction: str = ""
+    worktree_branch: str | None = None
+    verify_result: dict[str, Any] | None = None
+
+
+class ArenaRun(BaseModel):
+    """Parallel Best-of-N coding competition across isolated Git worktrees."""
+
+    arena_id: str
+    title: str
+    prompt: str
+    workspace_root: str
+    verify_command: str = ""
+    status: Literal["running", "ready", "completed", "failed"] = "running"
+    candidates: list[ArenaCandidate] = Field(default_factory=list)
+    winner_session_id: str | None = None
+    winner_merge_message: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
 class CheckpointRecord(BaseModel):
     """Workspace snapshot metadata enabling safe /undo rollback."""
 

@@ -184,12 +184,14 @@ function extractMessageParts(content: AgentMessage["content"]): {
 
 interface AgentWorkspaceConsoleProps {
   onSwitchToResearch?: () => void;
+  onSwitchToArena?: () => void;
   initialSessionId?: string | null;
   onInitialSessionConsumed?: () => void;
 }
 
 export function AgentWorkspaceConsole({
   onSwitchToResearch,
+  onSwitchToArena,
   initialSessionId,
   onInitialSessionConsumed,
 }: AgentWorkspaceConsoleProps) {
@@ -1465,6 +1467,18 @@ export function AgentWorkspaceConsole({
         ]);
       },
     },
+    ...(onSwitchToArena
+      ? [
+          {
+            id: "act-arena",
+            group: "Action" as const,
+            label: "Open Best-of-N Worktree Arena",
+            detail: "Race two parallel isolated worktrees & merge the winner",
+            icon: "worktree" as const,
+            onSelect: () => onSwitchToArena(),
+          },
+        ]
+      : []),
     {
       id: "act-terminal",
       group: "Action",
@@ -1528,6 +1542,15 @@ export function AgentWorkspaceConsole({
                 className="py-3 text-[#7a7670] transition hover:text-[#f5f3ee]"
               >
                 Research
+              </button>
+            )}
+            {onSwitchToArena && (
+              <button
+                type="button"
+                onClick={onSwitchToArena}
+                className="py-3 text-[#7a7670] transition hover:text-[#f5f3ee]"
+              >
+                Arena
               </button>
             )}
           </nav>

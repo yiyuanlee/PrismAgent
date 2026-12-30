@@ -42,9 +42,13 @@ const PIPELINE_STEPS: { key: SessionStatus; label: string }[] = [
 
 interface ResearchDashboardProps {
   onSwitchToWorkspace?: (sessionId?: string) => void;
+  onSwitchToArena?: () => void;
 }
 
-export function ResearchDashboard({ onSwitchToWorkspace }: ResearchDashboardProps) {
+export function ResearchDashboard({
+  onSwitchToWorkspace,
+  onSwitchToArena,
+}: ResearchDashboardProps) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSession, setActiveSession] = useState<ResearchSession | null>(null);
   const [streamingReport, setStreamingReport] = useState("");
@@ -288,6 +292,15 @@ export function ResearchDashboard({ onSwitchToWorkspace }: ResearchDashboardProp
               Research
               <span className="absolute bottom-0 left-0 right-0 h-[1px] bg-[#f5f3ee]" />
             </span>
+            {onSwitchToArena && (
+              <button
+                type="button"
+                onClick={onSwitchToArena}
+                className="py-3 text-[#7a7670] transition hover:text-[#f5f3ee]"
+              >
+                Arena
+              </button>
+            )}
           </nav>
 
           <span className="hidden md:inline font-mono-code text-[11px] text-[#59554f]">

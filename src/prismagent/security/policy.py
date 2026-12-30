@@ -245,8 +245,8 @@ class PolicyEngine:
                     reason="Network tool auto-approved under full-auto.",
                     allowlist_key=allow_key,
                 )
-            # Built-in web search/fetch are low-risk read-only network lookups
-            if tool_name in {"web_search", "fetch_webpage", "deep_research"}:
+            # Built-in web search/fetch/verify are low-risk read-only network lookups
+            if tool_name in {"web_search", "fetch_webpage", "deep_research", "verify_web_page"}:
                 return PolicyDecision(
                     action="allow",
                     reason="Read-only web research tool allowed.",

@@ -6,6 +6,8 @@ import type {
   ApprovalDecision,
   ApprovalMode,
   ApprovalRule,
+  ArenaRunDetail,
+  ArenaRunSummary,
   BrowseResponse,
   CheckpointRecord,
   DiffFileEntry,
@@ -469,6 +471,74 @@ export async function deleteSecurityRule(
   return apiFetch(`/api/security/rules/${encodeURIComponent(ruleId)}`, {
     method: "DELETE",
   });
+}
+
+// =====================================================================
+// v0.8 Best-of-N Parallel Worktree Arena APIs (/api/arena/*)
+// =====================================================================
+
+export async function listArenaRuns(limit = 20): Promise<ArenaRunSummary[]> {
+  const data = await apiFetch<{ arenas: ArenaRunSummary[] }>(`/api/arena?limit=${limit}`);
+  return data.arenas;
+}
+
+export async function startArenaRun(payload: {
+  prompt: string;
+  title?: string;
+  verify_command?: string;
+  candidates?: Array<{
+    label: string;
+    tier: "reasoning" | "fast";
+    extra_instruction?: string;
+  }>;
+}): Promise<ArenaRunDetail> {
+  return apiFetch<ArenaRunDetail>("/api/arena", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getArenaDetail(arenaId: string): Promise<ArenaRunDetail> {
+  return apiFetch<ArenaRunDetail>(`/api/arena/${encodeURIComponent(arenaId)}`);
+}
+
+export async function verifyArenaRun(
+  arenaId: string,
+  command?: string
+): Promise<ArenaRunDetail> {
+  return apiFetch<ArenaRunDetail>(`/api/arena/${encodeURIComponent(arenaId)}/verify`, {
+    method: "POST",
+    body: JSON.stringify({ command: command ?? null }),
+  });
+}
+
+export async function pickArenaWinner(
+  arenaId: string,
+  payload: {
+    winner_session_id: string;
+    commit_message?: string;
+    cleanup_losers?: boolean;
+  }
+): Promise<{
+  arena_id: string;
+  winner_session_id: string;
+  merge: Record<string, string>;
+  cleaned_losers: string[];
+}> {
+  return apiFetch(`/api/arena/${encodeURIComponent(arenaId)}/pick`, {
+    method: "POST",
+    body: JSON.stringify({
+      winner_session_id: payload.winner_session_id,
+      commit_message: payload.commit_message ?? null,
+      cleanup_losers: payload.cleanup_losers ?? true,
+    }),
+  });
+}
+
+export async function deleteArenaRun(
+  arenaId: string
+): Promise<{ ok: boolean; deleted: string }> {
+  return apiFetch(`/api/arena/${encodeURIComponent(arenaId)}`, { method: "DELETE" });
 }
 
 export async function getAgentEvents(

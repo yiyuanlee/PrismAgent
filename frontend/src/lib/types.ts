@@ -386,3 +386,39 @@ export interface CheckpointRecord {
   created_at: string;
   is_active?: boolean;
 }
+
+export interface ArenaCandidateDetail {
+  label: string;
+  session_id: string;
+  tier: "reasoning" | "fast";
+  extra_instruction: string;
+  worktree_branch?: string | null;
+  session_status: string;
+  error?: string | null;
+  total_tokens: number;
+  cached_tokens?: number;
+  estimated_cost_usd: number;
+  summary: string;
+  diff: string;
+  files: DiffFileEntry[];
+  added: number;
+  removed: number;
+  verify_result?: TerminalExecResult | null;
+}
+
+export interface ArenaRunSummary {
+  arena_id: string;
+  title: string;
+  prompt: string;
+  workspace_root: string;
+  verify_command: string;
+  status: "running" | "ready" | "completed" | "failed";
+  winner_session_id?: string | null;
+  winner_merge_message?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArenaRunDetail extends ArenaRunSummary {
+  candidates: ArenaCandidateDetail[];
+}

@@ -1,6 +1,6 @@
 [project]
 name = "prismagent"
-version = "0.2.0"
+version = "0.8.0"
 description = "PrismAgent — Autonomous Multi-Agent Coding & Deep Research Platform with Streaming Tool Calls, OS Sandbox, Git Checkpoints, Textual TUI, MCP, and Eval Harness."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,6 +24,9 @@ prismagent = "prismagent.cli.main:app"
 prism = "prismagent.cli.main:app"
 
 [project.optional-dependencies]
+browser = [
+    "playwright>=1.50.0",
+]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",

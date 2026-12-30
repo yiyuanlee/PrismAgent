@@ -11,6 +11,7 @@ from typing import Any, Literal
 import httpx
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
@@ -199,6 +200,29 @@ class UpdatePlanRequest(BaseModel):
     steps: list[PlanStep] = Field(default_factory=list, max_length=50)
 
 
+class ArenaCandidateInput(BaseModel):
+    label: str = Field(..., min_length=1, max_length=60)
+    tier: Literal["reasoning", "fast"] = "reasoning"
+    extra_instruction: str = Field(default="", max_length=1000)
+
+
+class StartArenaRequest(BaseModel):
+    prompt: str = Field(..., min_length=3, max_length=10_000)
+    title: str | None = Field(default=None, max_length=120)
+    verify_command: str = Field(default="", max_length=500)
+    candidates: list[ArenaCandidateInput] | None = None
+
+
+class VerifyArenaRequest(BaseModel):
+    command: str | None = Field(default=None, max_length=500)
+
+
+class PickArenaWinnerRequest(BaseModel):
+    winner_session_id: str = Field(..., min_length=1, max_length=100)
+    commit_message: str | None = Field(default=None, max_length=300)
+    cleanup_losers: bool = True
+
+
 def _mask_key(key: str) -> str:
     clean = key.strip()
     if not clean or "your-" in clean.lower():
@@ -258,7 +282,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     api = FastAPI(
         title="PrismAgent API",
-        version="0.2.0",
+        version="0.8.0",
         lifespan=lifespan,
     )
     api.add_middleware(
@@ -282,7 +306,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "0.3.0",
+            "version": "0.8.0",
             "provider": cfg.llm_provider,
             "fast_model": runtime.router.resolve_model("fast"),
             "reasoning_model": runtime.router.resolve_model("reasoning"),
@@ -526,6 +550,79 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not deleted:
             raise HTTPException(status_code=404, detail="Approval rule not found")
         return {"ok": True, "deleted": rule_id}
+
+    # =====================================================================
+    # v0.8 Best-of-N Parallel Worktree Arena & Artifact Preview APIs
+    # =====================================================================
+
+    @api.get("/api/arena")
+    async def list_arena_runs(limit: int = 20) -> dict[str, Any]:
+        runs = await store.list_arena_runs(
+            workspace_root=str(runtime.workspace_root), limit=limit
+        )
+        return {"arenas": [r.model_dump() for r in runs]}
+
+    @api.post("/api/arena")
+    async def start_arena_run(req: StartArenaRequest) -> dict[str, Any]:
+        try:
+            arena = await runtime.start_arena(
+                prompt=req.prompt,
+                candidates_spec=[c.model_dump() for c in req.candidates]
+                if req.candidates
+                else None,
+                verify_command=req.verify_command,
+                title=req.title,
+            )
+            return await runtime.get_arena_detail(arena.arena_id)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.get("/api/arena/{arena_id}")
+    async def get_arena_run(arena_id: str) -> dict[str, Any]:
+        try:
+            return await runtime.get_arena_detail(arena_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.post("/api/arena/{arena_id}/verify")
+    async def verify_arena_run(
+        arena_id: str, req: VerifyArenaRequest
+    ) -> dict[str, Any]:
+        try:
+            return await runtime.verify_arena(arena_id, command=req.command)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/arena/{arena_id}/pick")
+    async def pick_arena_winner(
+        arena_id: str, req: PickArenaWinnerRequest
+    ) -> dict[str, Any]:
+        try:
+            return await runtime.pick_arena_winner(
+                arena_id,
+                winner_session_id=req.winner_session_id,
+                commit_message=req.commit_message,
+                cleanup_losers=req.cleanup_losers,
+            )
+        except (ValueError, FileNotFoundError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.delete("/api/arena/{arena_id}")
+    async def delete_arena_run(arena_id: str) -> dict[str, Any]:
+        deleted = await runtime.delete_arena(arena_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Arena run not found")
+        return {"ok": True, "deleted": arena_id}
+
+    @api.get("/api/artifacts/{filename}")
+    async def get_artifact_file(filename: str) -> FileResponse:
+        if "/" in filename or "\\" in filename or ".." in filename:
+            raise HTTPException(status_code=400, detail="Invalid artifact filename")
+        art_root = cfg.artifacts_dir.resolve()
+        target = (art_root / filename).resolve()
+        if not target.is_relative_to(art_root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Artifact not found")
+        return FileResponse(target)
 
     # =====================================================================
     # v2 Agent Sessions API (/api/sessions/*)

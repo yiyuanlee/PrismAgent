@@ -10,6 +10,7 @@ from prismagent.schemas import (
     AgentEvent,
     AgentSession,
     ApprovalRule,
+    ArenaRun,
     CheckpointRecord,
     ResearchSession,
     TraceRecord,
@@ -130,6 +131,19 @@ class StateStore:
                     scope TEXT NOT NULL,
                     workspace_root TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS arena_runs (
+                    arena_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 )
                 """
             )
@@ -591,5 +605,75 @@ class StateStore:
             cur = await db.execute(
                 "DELETE FROM approval_rules WHERE rule_id = ?", (rule_id,)
             )
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def save_arena_run(self, arena: ArenaRun) -> None:
+        arena.updated_at = utc_now_iso()
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO arena_runs (
+                    arena_id, title, workspace_root, status, payload_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(arena_id) DO UPDATE SET
+                    title = excluded.title,
+                    status = excluded.status,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    arena.arena_id,
+                    arena.title,
+                    arena.workspace_root,
+                    arena.status,
+                    arena.model_dump_json(),
+                    arena.created_at,
+                    arena.updated_at,
+                ),
+            )
+            await db.commit()
+
+    async def get_arena_run(self, arena_id: str) -> ArenaRun | None:
+        async with (
+            aiosqlite.connect(self.db_path) as db,
+            db.execute(
+                "SELECT payload_json FROM arena_runs WHERE arena_id = ?", (arena_id,)
+            ) as cursor,
+        ):
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            return ArenaRun.model_validate_json(row[0])
+
+    async def list_arena_runs(
+        self, workspace_root: str | None = None, limit: int = 20
+    ) -> list[ArenaRun]:
+        async with aiosqlite.connect(self.db_path) as db:
+            if workspace_root:
+                norm = str(Path(workspace_root).resolve())
+                cursor = await db.execute(
+                    """
+                    SELECT payload_json FROM arena_runs
+                    WHERE workspace_root = ?
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (norm, limit),
+                )
+            else:
+                cursor = await db.execute(
+                    """
+                    SELECT payload_json FROM arena_runs
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (limit,),
+                )
+            rows = await cursor.fetchall()
+            await cursor.close()
+            return [ArenaRun.model_validate_json(r[0]) for r in rows]
+
+    async def delete_arena_run(self, arena_id: str) -> bool:
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute("DELETE FROM arena_runs WHERE arena_id = ?", (arena_id,))
             await db.commit()
             return cur.rowcount > 0
