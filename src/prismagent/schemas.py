@@ -18,7 +18,9 @@ RiskLevel = Literal["read", "write", "exec", "network"]
 ApprovalMode = Literal["suggest", "auto-edit", "full-auto"]
 SessionMode = Literal["code", "plan", "research"]
 AgentSessionStatus = Literal["idle", "running", "awaiting_approval", "cancelled", "failed"]
-ApprovalDecision = Literal["approve", "approve_session", "reject"]
+ApprovalDecision = Literal["approve", "approve_session", "approve_rule", "reject"]
+RuleEffect = Literal["allow", "deny"]
+RuleScope = Literal["workspace", "global"]
 
 
 class ToolCallRequest(BaseModel):
@@ -83,6 +85,18 @@ class PendingApproval(BaseModel):
     risk_level: RiskLevel = "exec"
     reason: str = ""
     preview_diff: str | None = None
+    suggested_rule: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ApprovalRule(BaseModel):
+    """Persistent fine-grained command allow/deny rule."""
+
+    rule_id: str
+    pattern: str
+    effect: RuleEffect = "allow"
+    scope: RuleScope = "workspace"
+    workspace_root: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
 
 

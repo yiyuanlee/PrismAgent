@@ -9,6 +9,7 @@ import aiosqlite
 from prismagent.schemas import (
     AgentEvent,
     AgentSession,
+    ApprovalRule,
     CheckpointRecord,
     ResearchSession,
     TraceRecord,
@@ -117,6 +118,18 @@ class StateStore:
                     path TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     last_used_at TEXT NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS approval_rules (
+                    rule_id TEXT PRIMARY KEY,
+                    pattern TEXT NOT NULL,
+                    effect TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    created_at TEXT NOT NULL
                 )
                 """
             )
@@ -507,3 +520,76 @@ class StateStore:
                 )
                 for r in rows
             ]
+
+    async def save_approval_rule(self, rule: ApprovalRule) -> ApprovalRule:
+        async with aiosqlite.connect(self.db_path) as db:
+            # Avoid duplicate pattern + scope + workspace entries by replacing existing match
+            await db.execute(
+                """
+                DELETE FROM approval_rules
+                WHERE pattern = ? AND scope = ? AND workspace_root = ?
+                """,
+                (rule.pattern, rule.scope, rule.workspace_root),
+            )
+            await db.execute(
+                """
+                INSERT INTO approval_rules (
+                    rule_id, pattern, effect, scope, workspace_root, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rule.rule_id,
+                    rule.pattern,
+                    rule.effect,
+                    rule.scope,
+                    rule.workspace_root,
+                    rule.created_at,
+                ),
+            )
+            await db.commit()
+        return rule
+
+    async def list_approval_rules(
+        self, workspace_root: str | None = None
+    ) -> list[ApprovalRule]:
+        async with aiosqlite.connect(self.db_path) as db:
+            if workspace_root:
+                norm = str(Path(workspace_root).resolve())
+                cursor = await db.execute(
+                    """
+                    SELECT rule_id, pattern, effect, scope, workspace_root, created_at
+                    FROM approval_rules
+                    WHERE scope = 'global' OR workspace_root = ?
+                    ORDER BY created_at DESC
+                    """,
+                    (norm,),
+                )
+            else:
+                cursor = await db.execute(
+                    """
+                    SELECT rule_id, pattern, effect, scope, workspace_root, created_at
+                    FROM approval_rules
+                    ORDER BY created_at DESC
+                    """
+                )
+            rows = await cursor.fetchall()
+            await cursor.close()
+            return [
+                ApprovalRule(
+                    rule_id=r[0],
+                    pattern=r[1],
+                    effect=r[2],
+                    scope=r[3],
+                    workspace_root=r[4],
+                    created_at=r[5],
+                )
+                for r in rows
+            ]
+
+    async def delete_approval_rule(self, rule_id: str) -> bool:
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "DELETE FROM approval_rules WHERE rule_id = ?", (rule_id,)
+            )
+            await db.commit()
+            return cur.rowcount > 0

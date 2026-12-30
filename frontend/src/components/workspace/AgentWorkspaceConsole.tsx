@@ -58,6 +58,7 @@ import {
   sendAgentMessage,
   undoAgentFile,
   undoAgentSession,
+  updateSessionPlan,
 } from "@/lib/api";
 import {
   isNotificationsEnabled,
@@ -1246,12 +1247,35 @@ export function AgentWorkspaceConsole({
       const updated = await patchAgentSession(activeSession.session_id, { mode: "code" });
       setActiveSession(updated);
       await refreshSessions();
+      const activeSteps = planSteps.filter((s) => s.status !== "skipped");
+      const checklistText =
+        activeSteps.length > 0
+          ? `\n\nFollow this approved checklist:\n${activeSteps
+              .map((s, i) => `${i + 1}. [${s.status}] ${s.title}`)
+              .join("\n")}`
+          : "";
       await handleSend(
-        "The plan above is approved. Switch to implementation and execute it step by step, then verify with tests."
+        `The plan above is approved. Switch to implementation and execute it step by step, then verify with tests.${checklistText}`
       );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to start plan execution");
     }
+  };
+
+  const handleUpdatePlanSteps = async (steps: PlanStep[]) => {
+    setPlanSteps(steps);
+    if (!activeSession) return;
+    try {
+      const updated = await updateSessionPlan(activeSession.session_id, steps);
+      setActiveSession(updated);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to update plan");
+    }
+  };
+
+  const handleSendTerminalToAgent = (snippet: string) => {
+    setPrompt((prev) => (prev.trim() ? `${prev.trim()}\n\n${snippet}` : snippet));
+    requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   const handleSettingsSaved = (saved: RuntimeSettings) => {
@@ -1440,6 +1464,14 @@ export function AgentWorkspaceConsole({
           },
         ]);
       },
+    },
+    {
+      id: "act-terminal",
+      group: "Action",
+      label: "Open Interactive Workspace Shell",
+      detail: `Run commands directly inside ${workspaceName}`,
+      icon: "terminal",
+      onSelect: () => setInspectorTab("terminal"),
     },
     {
       id: "act-extensions",
@@ -2230,7 +2262,10 @@ export function AgentWorkspaceConsole({
         <InspectorPane
           activeTab={inspectorTab}
           onTabChange={setInspectorTab}
+          sessionId={activeSession?.session_id}
+          workspaceName={workspaceName}
           planSteps={planSteps}
+          onUpdatePlanSteps={(steps) => void handleUpdatePlanSteps(steps)}
           subagents={subagents}
           tools={tools}
           mcpServers={mcpServers}
@@ -2251,6 +2286,7 @@ export function AgentWorkspaceConsole({
           onCreatePR={handleCreatePR}
           terminalLogs={terminalLogs}
           onClearTerminal={() => setTerminalLogs([])}
+          onSendTerminalToAgent={handleSendTerminalToAgent}
           filePreview={filePreview}
           filePreviewLoading={filePreviewLoading}
           highlightLines={highlightLines}

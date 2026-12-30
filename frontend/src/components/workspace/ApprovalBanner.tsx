@@ -80,6 +80,19 @@ export function ApprovalBanner({ approval, submitting, onResolve }: ApprovalBann
         >
           Always in Thread
         </button>
+        {approval.suggested_rule && (
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() =>
+              onResolve(approval.call_id, "approve_rule", approval.suggested_rule || "")
+            }
+            className="inline-flex items-center gap-1.5 rounded-[5px] border border-[#c4a97d]/50 bg-[#1a1712] px-3 py-1.5 font-mono-code text-[11px] text-[#c4a97d] transition hover:border-[#c4a97d] hover:text-[#f5f3ee] disabled:opacity-50"
+            title="Persist workspace allow rule for matching commands"
+          >
+            Always Allow &ldquo;{approval.suggested_rule}&rdquo;
+          </button>
+        )}
         <button
           type="button"
           disabled={submitting}

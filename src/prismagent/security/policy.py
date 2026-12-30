@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from prismagent.schemas import ApprovalMode, RiskLevel
+from prismagent.schemas import ApprovalMode, ApprovalRule, RiskLevel
 
 SENSITIVE_PATTERNS = (
     ".ssh/*",
@@ -104,6 +104,29 @@ class PolicyEngine:
             return f"exec:{first_token}"
         return f"tool:{tool_name}"
 
+    @staticmethod
+    def suggest_rule_pattern(tool_name: str, arguments: dict[str, Any]) -> str | None:
+        if tool_name != "run_command":
+            return None
+        cmd = str(arguments.get("command", "")).strip()
+        if not cmd:
+            return None
+        parts = cmd.split()
+        if len(parts) >= 2 and parts[0] in {"npm", "yarn", "pnpm", "git", "python", "python3", "uv", "cargo", "go", "docker"}:
+            return f"{parts[0]} {parts[1]} *"
+        return f"{parts[0]} *"
+
+    @staticmethod
+    def _matches_rule(command: str, pattern: str) -> bool:
+        cmd = command.strip()
+        pat = pattern.strip()
+        if not cmd or not pat:
+            return False
+        if fnmatch.fnmatch(cmd, pat):
+            return True
+        # Treat "pytest *" as also matching bare "pytest"
+        return pat.endswith(" *") and cmd == pat[:-2].strip()
+
     def evaluate(
         self,
         tool_name: str,
@@ -111,6 +134,7 @@ class PolicyEngine:
         arguments: dict[str, Any],
         approval_mode: ApprovalMode,
         session_allowlist: list[str],
+        persistent_rules: list[ApprovalRule] | None = None,
     ) -> PolicyDecision:
         allow_key = self.build_allowlist_key(tool_name, arguments)
 
@@ -123,9 +147,20 @@ class PolicyEngine:
                 except PermissionError as exc:
                     return PolicyDecision(action="deny", reason=str(exc), allowlist_key=allow_key)
 
-        # 2. Dangerous shell commands ALWAYS require explicit approval
+        # 2. Shell command evaluation with persistent deny/allow rules
         if tool_name == "run_command":
             cmd = str(arguments.get("command", ""))
+            rules = persistent_rules or []
+
+            # Explicit persistent DENY rules always win (even under full-auto)
+            for rule in rules:
+                if rule.effect == "deny" and self._matches_rule(cmd, rule.pattern):
+                    return PolicyDecision(
+                        action="deny",
+                        reason=f"Blocked by persistent deny rule `{rule.pattern}`.",
+                        allowlist_key=allow_key,
+                    )
+
             cmd_class = classify_command(cmd)
             if cmd_class == "dangerous":
                 return PolicyDecision(
@@ -133,6 +168,16 @@ class PolicyEngine:
                     reason=f"High-risk command detected: `{cmd[:120]}`",
                     allowlist_key=allow_key,
                 )
+
+            # Persistent ALLOW rules auto-approve non-dangerous commands
+            for rule in rules:
+                if rule.effect == "allow" and self._matches_rule(cmd, rule.pattern):
+                    return PolicyDecision(
+                        action="allow",
+                        reason=f"Matched persistent allow rule `{rule.pattern}` ({rule.scope}).",
+                        allowlist_key=allow_key,
+                    )
+
             if allow_key in session_allowlist:
                 return PolicyDecision(
                     action="allow",

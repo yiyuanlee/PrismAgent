@@ -1,9 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Bell, Check, Loader2, RefreshCw, X } from "lucide-react";
+import { Bell, Check, Loader2, Plus, RefreshCw, Shield, Trash2, X } from "lucide-react";
 import {
+  createSecurityRule,
+  deleteSecurityRule,
   getRuntimeSettings,
+  listSecurityRules,
   probeProviderModels,
   updateRuntimeSettings,
 } from "@/lib/api";
@@ -16,7 +19,7 @@ import {
   setNotificationSoundEnabled,
   setNotificationsEnabled,
 } from "@/lib/notifications";
-import type { ApprovalMode, RuntimeSettings } from "@/lib/types";
+import type { ApprovalMode, ApprovalRule, RuleEffect, RuleScope, RuntimeSettings } from "@/lib/types";
 
 interface SettingsModalProps {
   open: boolean;
@@ -88,24 +91,34 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
   const [notifyEnabled, setNotifyEnabled] = useState(false);
   const [notifySound, setNotifySound] = useState(true);
   const [notifyPerm, setNotifyPerm] = useState<NotificationPermission | "unsupported">("default");
+  const [rules, setRules] = useState<ApprovalRule[]>([]);
+  const [rulePattern, setRulePattern] = useState("");
+  const [ruleEffect, setRuleEffect] = useState<RuleEffect>("allow");
+  const [ruleScope, setRuleScope] = useState<RuleScope>("workspace");
+  const [addingRule, setAddingRule] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
     setProbeStatus(null);
     setApiKey("");
+    setRulePattern("");
     setNotifyEnabled(isNotificationsEnabled());
     setNotifySound(isNotificationSoundEnabled());
     setNotifyPerm(getNotificationPermission());
     setLoading(true);
-    void getRuntimeSettings()
-      .then((s) => {
+    void Promise.all([
+      getRuntimeSettings(),
+      listSecurityRules().catch(() => [] as ApprovalRule[]),
+    ])
+      .then(([s, ruleList]) => {
         setProvider(s.llm_provider);
         setBaseUrl(s.base_url);
         setMaskedKey(s.api_key_masked);
         setReasoningModel(s.reasoning_model);
         setFastModel(s.fast_model);
         setApprovalMode(s.approval_mode);
+        setRules(ruleList);
       })
       .catch((err) => {
         setErrorMsg(err instanceof Error ? err.message : "Failed to load settings");
@@ -114,6 +127,31 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
   }, [open]);
 
   if (!open) return null;
+
+  const handleAddRule = async () => {
+    const pat = rulePattern.trim();
+    if (!pat) return;
+    setAddingRule(true);
+    setErrorMsg(null);
+    try {
+      await createSecurityRule({ pattern: pat, effect: ruleEffect, scope: ruleScope });
+      setRulePattern("");
+      setRules(await listSecurityRules());
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to add security rule");
+    } finally {
+      setAddingRule(false);
+    }
+  };
+
+  const handleDeleteRule = async (ruleId: string) => {
+    try {
+      await deleteSecurityRule(ruleId);
+      setRules((prev) => prev.filter((r) => r.rule_id !== ruleId));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to delete rule");
+    }
+  };
 
   const handleProbeModels = async () => {
     setProbing(true);
@@ -158,7 +196,7 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-xl rounded-[8px] border border-[#2c2a26] bg-[#0e0e0d] shadow-2xl">
+      <div className="flex max-h-[88vh] w-full max-w-xl flex-col rounded-[8px] border border-[#2c2a26] bg-[#0e0e0d] shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#1f1e1c] px-5 py-3.5">
           <div>
@@ -184,7 +222,7 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
             Loading configuration...
           </div>
         ) : (
-          <form onSubmit={handleSave} className="p-5 space-y-4 text-xs">
+          <form onSubmit={handleSave} className="overflow-y-auto p-5 space-y-4 text-xs">
             {errorMsg && (
               <div className="rounded-[5px] border border-[#a61c28]/50 bg-[#1a0d0f] px-3 py-2 text-[#e5a2a8]">
                 {errorMsg}
@@ -415,6 +453,95 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
                   <span className="font-mono-code text-[10px]">Chime</span>
                 </label>
               </div>
+            </div>
+
+            {/* Persistent Command Security Rules */}
+            <div className="rounded-[5px] border border-[#1f1e1c] bg-[#121211] p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Shield className="h-3.5 w-3.5 text-[#c4a97d]" />
+                  <span className="font-mono-code text-[10px] uppercase tracking-[0.14em] text-[#ccc8bf]">
+                    Command Approval Rules · {rules.length}
+                  </span>
+                </div>
+                <span className="font-mono-code text-[10px] text-[#59554f]">
+                  Deny overrides Full-Auto
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  value={rulePattern}
+                  onChange={(e) => setRulePattern(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleAddRule();
+                    }
+                  }}
+                  placeholder="Pattern e.g. pytest *, npm run *, git push *"
+                  className="flex-1 min-w-[160px] rounded-[4px] border border-[#262421] bg-[#0d0d0c] px-2.5 py-1.5 font-mono-code text-[11px] text-[#f5f3ee] outline-none placeholder:text-[#59554f] focus:border-[#c4a97d]/60"
+                />
+                <select
+                  value={ruleEffect}
+                  onChange={(e) => setRuleEffect(e.target.value as RuleEffect)}
+                  className="rounded-[4px] border border-[#262421] bg-[#0d0d0c] px-2 py-1.5 font-mono-code text-[11px] text-[#ccc8bf] outline-none"
+                >
+                  <option value="allow">Allow</option>
+                  <option value="deny">Deny</option>
+                </select>
+                <select
+                  value={ruleScope}
+                  onChange={(e) => setRuleScope(e.target.value as RuleScope)}
+                  className="rounded-[4px] border border-[#262421] bg-[#0d0d0c] px-2 py-1.5 font-mono-code text-[11px] text-[#ccc8bf] outline-none"
+                >
+                  <option value="workspace">Workspace</option>
+                  <option value="global">Global</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={addingRule || !rulePattern.trim()}
+                  onClick={() => void handleAddRule()}
+                  className="inline-flex items-center gap-1 rounded-[4px] border border-[#3a3328] bg-[#1a1712] px-2.5 py-1.5 font-mono-code text-[11px] text-[#c4a97d] transition hover:border-[#c4a97d] hover:text-[#f5f3ee] disabled:opacity-40"
+                >
+                  <Plus className="h-3 w-3" />
+                  Add
+                </button>
+              </div>
+
+              {rules.length > 0 && (
+                <div className="divide-y divide-[#1a1917] rounded-[4px] border border-[#1f1e1c] bg-[#0a0a0a] max-h-28 overflow-y-auto">
+                  {rules.map((r) => (
+                    <div
+                      key={r.rule_id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 font-mono-code text-[11px]"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`rounded-[3px] px-1.5 py-0.5 text-[9px] uppercase tracking-wider ${
+                            r.effect === "deny"
+                              ? "border border-[#a61c28]/50 bg-[#1a0d0f] text-[#d45b66]"
+                              : "border border-[#27382e] bg-[#0f1913] text-[#6fae8a]"
+                          }`}
+                        >
+                          {r.effect}
+                        </span>
+                        <span className="truncate text-[#e6e2da]">{r.pattern}</span>
+                        <span className="text-[10px] text-[#59554f]">{r.scope}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteRule(r.rule_id)}
+                        className="rounded p-0.5 text-[#59554f] hover:text-[#d45b66]"
+                        title="Remove rule"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-2 border-t border-[#1f1e1c] pt-3.5">

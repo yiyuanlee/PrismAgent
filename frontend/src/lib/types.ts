@@ -128,7 +128,9 @@ export type AgentSessionStatus =
   | "awaiting_approval"
   | "cancelled"
   | "failed";
-export type ApprovalDecision = "approve" | "approve_session" | "reject";
+export type ApprovalDecision = "approve" | "approve_session" | "approve_rule" | "reject";
+export type RuleEffect = "allow" | "deny";
+export type RuleScope = "workspace" | "global";
 
 export interface HealthInfo {
   status: string;
@@ -180,7 +182,26 @@ export interface PendingApproval {
   risk_level: RiskLevel;
   reason: string;
   preview_diff?: string | null;
+  suggested_rule?: string | null;
   created_at: string;
+}
+
+export interface ApprovalRule {
+  rule_id: string;
+  pattern: string;
+  effect: RuleEffect;
+  scope: RuleScope;
+  workspace_root: string;
+  created_at: string;
+}
+
+export interface TerminalExecResult {
+  command: string;
+  cwd: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
 }
 
 export interface ImageAttachment {

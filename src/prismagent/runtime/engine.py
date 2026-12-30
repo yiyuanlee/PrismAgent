@@ -22,14 +22,17 @@ from prismagent.schemas import (
     AgentSession,
     ApprovalDecision,
     ApprovalMode,
+    ApprovalRule,
     PendingApproval,
     PlanStep,
+    RuleEffect,
+    RuleScope,
     SessionMode,
     ToolCallRequest,
     ToolExecutionResult,
     TraceRecord,
 )
-from prismagent.security.policy import PolicyEngine
+from prismagent.security.policy import PolicyEngine, assert_workspace_path
 from prismagent.security.sandbox import SandboxRunner, build_sandbox_runner
 from prismagent.tools.base import ToolRegistry
 from prismagent.tools.plan_tools import UpdatePlanTool
@@ -586,6 +589,121 @@ class AgentRuntime:
         )
         return result
 
+    async def list_approval_rules(self) -> list[ApprovalRule]:
+        return await self.store.list_approval_rules(str(self.workspace_root))
+
+    async def add_approval_rule(
+        self,
+        pattern: str,
+        effect: RuleEffect = "allow",
+        scope: RuleScope = "workspace",
+    ) -> ApprovalRule:
+        clean = pattern.strip()
+        if not clean:
+            raise ValueError("Rule pattern cannot be empty.")
+        rule = ApprovalRule(
+            rule_id=f"rule_{uuid.uuid4().hex[:10]}",
+            pattern=clean,
+            effect=effect,
+            scope=scope,
+            workspace_root="" if scope == "global" else str(self.workspace_root),
+        )
+        return await self.store.save_approval_rule(rule)
+
+    async def delete_approval_rule(self, rule_id: str) -> bool:
+        return await self.store.delete_approval_rule(rule_id)
+
+    async def update_plan_steps(
+        self, session_id: str, steps: list[PlanStep]
+    ) -> AgentSession:
+        session = await self.store.get_agent_session(session_id)
+        if session is None:
+            raise ValueError(f"Session '{session_id}' not found.")
+        session.plan_steps = steps
+        await self.store.save_agent_session(session)
+        await self._emit(
+            session_id,
+            "plan_updated",
+            {"steps": [s.model_dump() for s in steps]},
+        )
+        return session
+
+    async def exec_terminal_command(
+        self,
+        command: str,
+        cwd: str = ".",
+        session_id: str | None = None,
+        timeout_seconds: float = 60.0,
+    ) -> dict[str, Any]:
+        """Run an interactive user shell command inside the active workspace or session worktree."""
+        import time
+
+        clean_cmd = command.strip()
+        if not clean_cmd:
+            raise ValueError("Command cannot be empty.")
+
+        base_root = self.workspace_root
+        if session_id:
+            sess = await self.store.get_agent_session(session_id)
+            if sess is not None:
+                candidate_root = Path(sess.workspace_root).resolve()
+                if candidate_root.exists():
+                    base_root = candidate_root
+
+        work_dir = assert_workspace_path(base_root, cwd or ".")
+        if not work_dir.is_dir():
+            work_dir = base_root
+
+        # Handle standalone `cd <path>` statefully inside workspace jail
+        if clean_cmd == "cd" or clean_cmd.startswith("cd "):
+            target_arg = clean_cmd[2:].strip() or "."
+            new_dir = (
+                base_root
+                if target_arg in {"~", "/"}
+                else assert_workspace_path(base_root, str((work_dir / target_arg).resolve()))
+            )
+            if not new_dir.exists() or not new_dir.is_dir():
+                raise ValueError(f"Directory not found: '{target_arg}'")
+            rel_cwd = new_dir.relative_to(base_root).as_posix()
+            return {
+                "command": clean_cmd,
+                "cwd": rel_cwd or ".",
+                "exit_code": 0,
+                "stdout": "",
+                "stderr": "",
+                "duration_ms": 1.0,
+            }
+
+        started = time.perf_counter()
+        proc = await asyncio.create_subprocess_shell(
+            clean_cmd,
+            cwd=str(work_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            raw_out, raw_err = await asyncio.wait_for(
+                proc.communicate(), timeout=min(max(timeout_seconds, 1.0), 120.0)
+            )
+            exit_code = int(proc.returncode or 0)
+        except TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            raw_out = b""
+            raw_err = f"Command timed out after {int(timeout_seconds)}s.".encode()
+            exit_code = 124
+
+        duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        rel_cwd = work_dir.relative_to(base_root).as_posix()
+        return {
+            "command": clean_cmd,
+            "cwd": rel_cwd or ".",
+            "exit_code": exit_code,
+            "stdout": raw_out[:65_536].decode("utf-8", errors="replace"),
+            "stderr": raw_err[:65_536].decode("utf-8", errors="replace"),
+            "duration_ms": duration_ms,
+        }
+
     async def list_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
         session = await self.store.get_agent_session(session_id)
         if session is None:
@@ -1097,12 +1215,14 @@ class AgentRuntime:
                 },
             )
 
+            persistent_rules = await self.store.list_approval_rules(str(self.workspace_root))
             decision = active_policy.evaluate(
                 tool_name=tc.name,
                 risk_level=tool.risk_level,
                 arguments=tc.arguments,
                 approval_mode=session.approval_mode,
                 session_allowlist=session.session_allowlist,
+                persistent_rules=persistent_rules,
             )
 
             if decision.action == "deny":
@@ -1116,6 +1236,7 @@ class AgentRuntime:
                 continue
 
             if decision.action == "ask":
+                suggested_rule = active_policy.suggest_rule_pattern(tc.name, tc.arguments)
                 pending = PendingApproval(
                     call_id=tc.id,
                     tool_name=tc.name,
@@ -1123,6 +1244,7 @@ class AgentRuntime:
                     risk_level=tool.risk_level,
                     reason=decision.reason,
                     preview_diff=tool.preview_diff(tc.arguments),
+                    suggested_rule=suggested_rule,
                 )
                 session.pending_approvals.append(pending)
                 session.status = "awaiting_approval"
@@ -1164,7 +1286,13 @@ class AgentRuntime:
                         error="user_rejected",
                     )
                     continue
-                if (
+                if user_decision == "approve_rule":
+                    pat = (reject_reason or suggested_rule or "").strip()
+                    if pat:
+                        await self.add_approval_rule(
+                            pattern=pat, effect="allow", scope="workspace"
+                        )
+                elif (
                     user_decision == "approve_session"
                     and decision.allowlist_key
                     and decision.allowlist_key not in session.session_allowlist

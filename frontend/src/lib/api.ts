@@ -5,6 +5,7 @@ import type {
   AgentSessionSummary,
   ApprovalDecision,
   ApprovalMode,
+  ApprovalRule,
   BrowseResponse,
   CheckpointRecord,
   DiffFileEntry,
@@ -12,12 +13,16 @@ import type {
   HealthInfo,
   ImageAttachment,
   LearnResponse,
+  PlanStep,
   ProbeModelsResponse,
   ResearchSession,
+  RuleEffect,
+  RuleScope,
   RuntimeSettings,
   SessionMode,
   SessionSummary,
   SubTask,
+  TerminalExecResult,
   ToolMetadata,
   TracesResponse,
   WorkspaceFileContent,
@@ -414,6 +419,55 @@ export async function editResendMessage(
       content: payload.content,
       tier: payload.tier || "reasoning",
     }),
+  });
+}
+
+export async function updateSessionPlan(
+  sessionId: string,
+  steps: PlanStep[]
+): Promise<AgentSession> {
+  return apiFetch<AgentSession>(`/api/sessions/${sessionId}/plan`, {
+    method: "PUT",
+    body: JSON.stringify({ steps }),
+  });
+}
+
+export async function execTerminalCommand(payload: {
+  command: string;
+  cwd?: string;
+  session_id?: string | null;
+}): Promise<TerminalExecResult> {
+  return apiFetch<TerminalExecResult>("/api/terminal/exec", {
+    method: "POST",
+    body: JSON.stringify({
+      command: payload.command,
+      cwd: payload.cwd || ".",
+      session_id: payload.session_id ?? null,
+    }),
+  });
+}
+
+export async function listSecurityRules(): Promise<ApprovalRule[]> {
+  const data = await apiFetch<{ rules: ApprovalRule[] }>("/api/security/rules");
+  return data.rules;
+}
+
+export async function createSecurityRule(payload: {
+  pattern: string;
+  effect: RuleEffect;
+  scope: RuleScope;
+}): Promise<ApprovalRule> {
+  return apiFetch<ApprovalRule>("/api/security/rules", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteSecurityRule(
+  ruleId: string
+): Promise<{ ok: boolean; deleted: string }> {
+  return apiFetch(`/api/security/rules/${encodeURIComponent(ruleId)}`, {
+    method: "DELETE",
   });
 }
 

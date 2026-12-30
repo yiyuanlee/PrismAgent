@@ -22,7 +22,15 @@ from prismagent.core.store import StateStore
 from prismagent.llm.client import build_llm_router
 from prismagent.mcp.client import MCPManager, MCPServerConfig
 from prismagent.runtime.engine import AgentRuntime
-from prismagent.schemas import ApprovalDecision, ApprovalMode, SessionMode, SubTask
+from prismagent.schemas import (
+    ApprovalDecision,
+    ApprovalMode,
+    PlanStep,
+    RuleEffect,
+    RuleScope,
+    SessionMode,
+    SubTask,
+)
 from prismagent.security.policy import assert_workspace_path
 from prismagent.skills.loader import (
     delete_workspace_skill,
@@ -172,6 +180,23 @@ class EditResendRequest(BaseModel):
     message_index: int = Field(..., ge=0)
     content: str = Field(..., min_length=1, max_length=20_000)
     tier: str = Field(default="reasoning")
+
+
+class TerminalExecRequest(BaseModel):
+    command: str = Field(..., min_length=1, max_length=4000)
+    cwd: str = Field(default=".", max_length=500)
+    session_id: str | None = None
+    timeout_seconds: float = Field(default=60.0, ge=1.0, le=120.0)
+
+
+class CreateApprovalRuleRequest(BaseModel):
+    pattern: str = Field(..., min_length=1, max_length=200)
+    effect: RuleEffect = "allow"
+    scope: RuleScope = "workspace"
+
+
+class UpdatePlanRequest(BaseModel):
+    steps: list[PlanStep] = Field(default_factory=list, max_length=50)
 
 
 def _mask_key(key: str) -> str:
@@ -456,6 +481,51 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "tools": runtime.tools.list_metadata(),
             "research_tools": tools.list_metadata(),
         }
+
+    # =====================================================================
+    # v0.7 Interactive Terminal & Persistent Security Rules APIs
+    # =====================================================================
+
+    @api.post("/api/terminal/exec")
+    async def exec_terminal_command(req: TerminalExecRequest) -> dict[str, Any]:
+        try:
+            return await runtime.exec_terminal_command(
+                command=req.command,
+                cwd=req.cwd,
+                session_id=req.session_id,
+                timeout_seconds=req.timeout_seconds,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.get("/api/security/rules")
+    async def list_security_rules() -> dict[str, Any]:
+        rules = await runtime.list_approval_rules()
+        return {
+            "workspace_root": str(runtime.workspace_root),
+            "rules": [r.model_dump() for r in rules],
+        }
+
+    @api.post("/api/security/rules")
+    async def create_security_rule(req: CreateApprovalRuleRequest) -> dict[str, Any]:
+        try:
+            rule = await runtime.add_approval_rule(
+                pattern=req.pattern,
+                effect=req.effect,
+                scope=req.scope,
+            )
+            return rule.model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.delete("/api/security/rules/{rule_id}")
+    async def delete_security_rule(rule_id: str) -> dict[str, Any]:
+        deleted = await runtime.delete_approval_rule(rule_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Approval rule not found")
+        return {"ok": True, "deleted": rule_id}
 
     # =====================================================================
     # v2 Agent Sessions API (/api/sessions/*)
@@ -772,6 +842,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.put("/api/sessions/{session_id}/plan")
+    async def update_session_plan(
+        session_id: str, req: UpdatePlanRequest
+    ) -> dict[str, Any]:
+        try:
+            updated = await runtime.update_plan_steps(session_id, req.steps)
+            return _serialize_session(updated)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @api.delete("/api/sessions/{session_id}")
     async def delete_agent_session(session_id: str) -> dict[str, Any]:

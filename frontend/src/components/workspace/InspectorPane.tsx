@@ -1,7 +1,20 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { AtSign, Check, Circle, Loader2, RefreshCw, RotateCcw, Trash2, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  AtSign,
+  Check,
+  Circle,
+  Loader2,
+  MinusCircle,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-react";
 import type {
   CheckpointRecord,
   DiffFileEntry,
@@ -14,6 +27,7 @@ import type {
 } from "@/lib/types";
 import { TracePanel } from "../TracePanel";
 import { DiffViewer } from "./DiffViewer";
+import { InteractiveTerminal } from "./InteractiveTerminal";
 import { highlightCodeLine } from "./syntaxHighlight";
 
 export type InspectorTab = "plan" | "diff" | "terminal" | "preview" | "history" | "traces";
@@ -26,7 +40,10 @@ export interface LineRange {
 interface InspectorPaneProps {
   activeTab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
+  sessionId?: string | null;
+  workspaceName?: string;
   planSteps: PlanStep[];
+  onUpdatePlanSteps?: (steps: PlanStep[]) => void;
   subagents: SubagentActivity[];
   tools: ToolMetadata[];
   mcpServers: string[];
@@ -47,6 +64,7 @@ interface InspectorPaneProps {
   onCreatePR?: (title: string, body: string) => Promise<void>;
   terminalLogs: TerminalChunk[];
   onClearTerminal: () => void;
+  onSendTerminalToAgent?: (snippet: string) => void;
   filePreview: WorkspaceFileContent | null;
   filePreviewLoading: boolean;
   highlightLines?: LineRange | null;
@@ -61,7 +79,10 @@ interface InspectorPaneProps {
 export function InspectorPane({
   activeTab,
   onTabChange,
+  sessionId,
+  workspaceName = "Workspace",
   planSteps,
+  onUpdatePlanSteps,
   subagents,
   tools,
   mcpServers,
@@ -82,6 +103,7 @@ export function InspectorPane({
   onCreatePR,
   terminalLogs,
   onClearTerminal,
+  onSendTerminalToAgent,
   filePreview,
   filePreviewLoading,
   highlightLines,
@@ -95,6 +117,9 @@ export function InspectorPane({
   const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const [selectedRange, setSelectedRange] = useState<LineRange | null>(null);
   const anchorLineRef = useRef<number | null>(null);
+  const [newStepTitle, setNewStepTitle] = useState("");
+  const [editingStepIdx, setEditingStepIdx] = useState<number | null>(null);
+  const [editingStepText, setEditingStepText] = useState("");
 
   // Sync external highlight jump into selection
   useEffect(() => {
@@ -161,33 +186,195 @@ export function InspectorPane({
       <div className="flex-1 overflow-hidden">
         {activeTab === "plan" && (
           <div className="h-full overflow-y-auto p-4 space-y-6">
-            {/* Execution Checklist */}
+            {/* Editable Execution Checklist */}
             <section className="space-y-2.5">
-              <div className="text-[10px] font-medium uppercase tracking-[0.16em] text-[#7a7670]">
-                Execution Plan
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-medium uppercase tracking-[0.16em] text-[#7a7670]">
+                  Execution Plan
+                </span>
+                {planSteps.length > 0 && (
+                  <span className="font-mono-code text-[10px] text-[#c4a97d]">
+                    {planSteps.filter((s) => s.status === "done").length}/{planSteps.length} done
+                  </span>
+                )}
               </div>
+
+              {planSteps.length > 0 && (
+                <div className="h-[2px] w-full overflow-hidden rounded-full bg-[#1f1e1c]">
+                  <div
+                    className="h-full bg-[#c4a97d] transition-all"
+                    style={{
+                      width: `${Math.round(
+                        (planSteps.filter((s) => s.status === "done").length /
+                          Math.max(1, planSteps.length)) *
+                          100
+                      )}%`,
+                    }}
+                  />
+                </div>
+              )}
+
               {planSteps.length === 0 ? (
                 <div className="rounded-[5px] border border-dashed border-[#242320] p-4 text-xs text-[#59554f]">
-                  Multi-step checklists will appear here automatically.
+                  Multi-step checklists appear here automatically — or add your own steps below.
                 </div>
               ) : (
                 <div className="divide-y divide-[#1b1a18] rounded-[5px] border border-[#1f1e1c] bg-[#0a0a0a]">
-                  {planSteps.map((st, idx) => (
-                    <div
-                      key={idx}
-                      className={`flex items-start gap-2.5 px-3 py-2.5 text-xs ${
-                        st.status === "in_progress"
-                          ? "bg-[#151412] text-[#f5f3ee]"
+                  {planSteps.map((st, idx) => {
+                    const isEditing = editingStepIdx === idx;
+                    const cycleStatus = () => {
+                      if (!onUpdatePlanSteps) return;
+                      const nextStatus: PlanStep["status"] =
+                        st.status === "pending"
+                          ? "done"
                           : st.status === "done"
-                          ? "text-[#858078]"
-                          : "text-[#aba69d]"
-                      }`}
-                    >
-                      <StepIcon status={st.status} />
-                      <span className="flex-1 leading-relaxed">{st.title}</span>
-                    </div>
-                  ))}
+                          ? "skipped"
+                          : "pending";
+                      onUpdatePlanSteps(
+                        planSteps.map((s, i) => (i === idx ? { ...s, status: nextStatus } : s))
+                      );
+                    };
+                    const moveStep = (delta: number) => {
+                      if (!onUpdatePlanSteps) return;
+                      const target = idx + delta;
+                      if (target < 0 || target >= planSteps.length) return;
+                      const copy = [...planSteps];
+                      const [moved] = copy.splice(idx, 1);
+                      copy.splice(target, 0, moved);
+                      onUpdatePlanSteps(copy);
+                    };
+                    const removeStep = () => {
+                      if (!onUpdatePlanSteps) return;
+                      onUpdatePlanSteps(planSteps.filter((_, i) => i !== idx));
+                    };
+                    const commitStepEdit = () => {
+                      if (!onUpdatePlanSteps) return;
+                      const trimmed = editingStepText.trim();
+                      if (trimmed) {
+                        onUpdatePlanSteps(
+                          planSteps.map((s, i) => (i === idx ? { ...s, title: trimmed } : s))
+                        );
+                      }
+                      setEditingStepIdx(null);
+                      setEditingStepText("");
+                    };
+
+                    return (
+                      <div
+                        key={idx}
+                        className={`group flex items-start gap-2 px-3 py-2 text-xs ${
+                          st.status === "in_progress"
+                            ? "bg-[#151412] text-[#f5f3ee]"
+                            : st.status === "done"
+                            ? "text-[#858078]"
+                            : st.status === "skipped"
+                            ? "text-[#59554f] line-through"
+                            : "text-[#aba69d]"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={cycleStatus}
+                          disabled={!onUpdatePlanSteps}
+                          title="Click to cycle status (pending / done / skipped)"
+                          className="shrink-0 mt-0.5 disabled:cursor-default"
+                        >
+                          <StepIcon status={st.status} />
+                        </button>
+
+                        {isEditing ? (
+                          <input
+                            type="text"
+                            value={editingStepText}
+                            autoFocus
+                            onChange={(e) => setEditingStepText(e.target.value)}
+                            onBlur={commitStepEdit}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") commitStepEdit();
+                              if (e.key === "Escape") {
+                                setEditingStepIdx(null);
+                                setEditingStepText("");
+                              }
+                            }}
+                            className="flex-1 rounded-[3px] border border-[#c4a97d]/60 bg-[#141312] px-1.5 py-0.5 text-xs text-[#f5f3ee] outline-none"
+                          />
+                        ) : (
+                          <span
+                            onClick={() => {
+                              if (!onUpdatePlanSteps) return;
+                              setEditingStepIdx(idx);
+                              setEditingStepText(st.title);
+                            }}
+                            className="flex-1 leading-relaxed cursor-text hover:text-[#f5f3ee]"
+                            title="Click to edit step"
+                          >
+                            {st.title}
+                          </span>
+                        )}
+
+                        {onUpdatePlanSteps && !isEditing && (
+                          <div className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => moveStep(-1)}
+                              disabled={idx === 0}
+                              className="rounded p-0.5 text-[#59554f] hover:text-[#f5f3ee] disabled:opacity-25"
+                              title="Move up"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveStep(1)}
+                              disabled={idx === planSteps.length - 1}
+                              className="rounded p-0.5 text-[#59554f] hover:text-[#f5f3ee] disabled:opacity-25"
+                              title="Move down"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={removeStep}
+                              className="rounded p-0.5 text-[#59554f] hover:text-[#d45b66]"
+                              title="Delete step"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
+              )}
+
+              {onUpdatePlanSteps && sessionId && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const trimmed = newStepTitle.trim();
+                    if (!trimmed) return;
+                    onUpdatePlanSteps([...planSteps, { title: trimmed, status: "pending" }]);
+                    setNewStepTitle("");
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    type="text"
+                    value={newStepTitle}
+                    onChange={(e) => setNewStepTitle(e.target.value)}
+                    placeholder="Add plan step..."
+                    className="flex-1 rounded-[4px] border border-[#22211f] bg-[#111110] px-2.5 py-1.5 text-xs text-[#f5f3ee] outline-none placeholder:text-[#59554f] focus:border-[#c4a97d]/60"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!newStepTitle.trim()}
+                    className="inline-flex items-center gap-1 rounded-[4px] border border-[#2c2a26] bg-[#151412] px-2 py-1.5 font-mono-code text-[10px] text-[#c4a97d] transition hover:border-[#c4a97d] hover:text-[#f5f3ee] disabled:opacity-35"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add
+                  </button>
+                </form>
               )}
             </section>
 
@@ -269,39 +456,13 @@ export function InspectorPane({
         )}
 
         {activeTab === "terminal" && (
-          <div className="flex h-full flex-col">
-            <div className="flex items-center justify-between border-b border-[#1f1e1c] px-3.5 py-2 text-xs">
-              <span className="font-mono-code text-[11px] text-[#7a7670]">Sandbox Output</span>
-              <button
-                type="button"
-                onClick={onClearTerminal}
-                className="inline-flex items-center gap-1 rounded-[4px] border border-[#262421] bg-[#141312] px-2 py-1 text-[11px] text-[#858078] transition hover:text-[#f5f3ee]"
-              >
-                <Trash2 className="h-3 w-3" />
-                Clear
-              </button>
-            </div>
-            <div className="flex-1 overflow-auto bg-[#070707] p-3 font-mono-code text-[11px] leading-5 space-y-0.5">
-              {terminalLogs.length === 0 ? (
-                <div className="text-[#59554f]">No command output yet.</div>
-              ) : (
-                terminalLogs.map((chunk) => (
-                  <div
-                    key={chunk.id}
-                    className={`whitespace-pre-wrap break-all ${
-                      chunk.stream === "stderr"
-                        ? "text-[#d45b66]"
-                        : chunk.stream === "system"
-                        ? "text-[#c4a97d]"
-                        : "text-[#ccc8bf]"
-                    }`}
-                  >
-                    {chunk.text}
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
+          <InteractiveTerminal
+            sessionId={sessionId}
+            workspaceName={workspaceName}
+            agentLogs={terminalLogs}
+            onClearAgentLogs={onClearTerminal}
+            onSendToAgent={(snippet) => onSendTerminalToAgent?.(snippet)}
+          />
         )}
 
         {activeTab === "preview" && (
@@ -501,15 +662,18 @@ export function InspectorPane({
 
 function StepIcon({ status }: { status: PlanStep["status"] }) {
   if (status === "done") {
-    return <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#6fae8a]" />;
+    return <Check className="h-3.5 w-3.5 shrink-0 text-[#6fae8a]" />;
   }
   if (status === "in_progress") {
-    return <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[#c4a97d]" />;
+    return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#c4a97d]" />;
+  }
+  if (status === "skipped") {
+    return <MinusCircle className="h-3.5 w-3.5 shrink-0 text-[#59554f]" />;
   }
   if (status === "failed") {
-    return <X className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#d45b66]" />;
+    return <X className="h-3.5 w-3.5 shrink-0 text-[#d45b66]" />;
   }
-  return <Circle className="mt-0.5 h-3 w-3 shrink-0 text-[#47443f]" />;
+  return <Circle className="h-3 w-3 shrink-0 text-[#47443f]" />;
 }
 
 function RiskTag({ risk }: { risk: ToolMetadata["risk_level"] }) {
